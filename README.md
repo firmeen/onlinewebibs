@@ -308,8 +308,9 @@ catalog, member inventory, raw XML, and .env; do not reset output.
    custom Q configurations retain their existing storage.
 3. **JOB PLAN** prepares pending Js in order using local GETSTRUCTURE fields
    and saved member inventories. No GenToken, login, XMLA, or member discovery
-   is performed. Only selected cubes are planned. A job requiring a catalog
-   or incomplete inventory stays pending. Refresh those local inputs with
+   is performed. Only selected cubes are planned. Compatible complete inventory
+   may be reused from multiple preparations, with one snapshot per cube. A job
+   requiring a catalog or incomplete inventory stays pending. Refresh those local inputs with
    the existing catalog/member workflow when needed.
 4. The APPLIED list contains ready Q and J entries. **RUN QUERIES** runs Q
    entries with the existing custom query engine. **START COLLECTION** runs
@@ -317,10 +318,14 @@ catalog, member inventory, raw XML, and .env; do not reset output.
    no overlapping collection processes are created. STOP prevents the next
    job from starting. RESUME dispatches the selected Q or J to its original
    engine and saved plan. A partially failed J stops the collection queue.
+   A completed J is exported again locally when selected for collection, so a
+   stale SAVED status never bypasses the latest committed XML. No HTTP is needed
+   for a completed plan.
 5. On the first launch, a single compatible existing READY legacy preparation
    is adopted as J001 without regenerating any requests. If multiple legacy
    plans exist, choose the intended preparation in JOB DESIGNER and select
-   ADOPT PLAN. CLI can also select a preparation explicitly. Use
+   ADOPT PLAN. An unreferenced compatible managed READY plan can also be restored
+   with its original J ID; conflicting IDs are rejected. CLI can also select a preparation explicitly. Use
    `python oic_all_dim.py --status --prep-id <id>` to inspect it and
    `python oic_all_dim.py --prep-id <id>` to resume. CLI execution/export
    requires an explicit ID when more than one compatible READY plan exists.
@@ -330,8 +335,19 @@ catalog, member inventory, raw XML, and .env; do not reset output.
    X/Y changes replace only uncollected pages in an atomic SQLite transaction.
    COMMITTED and EMPTY rows, existing observations, and raw XML remain intact.
    Requests with a saved response or recovery-extended timeout are retained for the existing replay/retry mechanism.
-   FAILED requests remain visible; changing settings does not silently reset
-   terminal failures. A different cube scope requires a separate J.
+   Coverage is checked per dimension job and active scopes must partition the
+   original member/year/measure axes without overlap or missing coordinates.
+   JOB PLAN also restores eligible transient failures using the existing retry
+   policy. To recover a failed J without changing settings, EDIT J, APPLY, then
+   JOB PLAN. An unsplittable RESPONSE_TIMEOUT below 120s can be requeued at 120s;
+   a previously extended failed request can be retried when a higher timeout
+   is explicitly selected (special recovery capped at 600s). Access, invalid
+   query and source-version errors are not blindly retried. A different cube
+   scope for a READY plan requires a separate J.
+   If JOB PLAN is interrupted, the preparation reference and generated pages are
+   retained. Run JOB PLAN again with the same settings. A changed configuration
+   can replace an interrupted PREPARING plan only if it has no extraction history
+   or saved responses; the old plan is retained as STALE.
 7. **EXPORT CATALOG** is independent of the collection Excel. It reads local
    catalogs and compatible SQLite inventory without login or network calls.
    It writes `output/catalog/OIC_CATALOG.xlsx` (01 สรุปภาพรวม, 02 มุมมอง
@@ -339,7 +355,11 @@ catalog, member inventory, raw XML, and .env; do not reset output.
    Includes unsupported, unverified, mapped and verified fields, Thai captions,
    parent captions, inventory counts, status colors, freeze panes and filters.
    Missing metadata is left blank or UNKNOWN; technical identifiers are not
-   exported. A failed save retains the previous workbook.
+   exported. Effective verification status is used instead of promoting a field
+   from an older reported status. Unknown upstream support is distinguished from
+   collector eligibility; unmapped member captions are reported. A failed or
+   stopped save retains the previous workbook. If a sheet would exceed the Excel
+   row limit, export fails explicitly rather than dropping rows.
 
 The existing authentication supervisor, JWT renewal, curl_cffi transport,
 member discovery, Round Robin and request split/retry engine remain in use.

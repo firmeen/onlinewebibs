@@ -166,28 +166,46 @@ class OICDatabase:
                               (pid, fingerprint, time.time()))
             return dict(self.conn.execute("SELECT * FROM oic_preparations WHERE id=?", (pid,)).fetchone())
 
-    def clone_inventory(self, source, fingerprint, summary=None, scope=None):
-        """Copy only catalog/member inventory, leaving original extraction intact."""
+    def clone_inventory(self, source, fingerprint, summary=None, scope=None, supersede=None):
+        """Copy one compatible inventory per cube, never extraction data."""
         prep=uuid.uuid4().hex
         with self.transaction():
+            if isinstance(source,dict):
+                sources=dict(source)
+            else:
+                keys=scope if scope is not None else [r[0] for r in self.conn.execute(
+                    "SELECT cube FROM oic_cubes WHERE prep=?",(source,))]
+                sources={cube:source for cube in keys}
+            if not sources or (scope is not None and set(sources)!=set(scope)):
+                raise ValueError("Missing inventory source")
+            if supersede:
+                old=self.get_preparation(supersede)
+                if not old or old["status"]!="PREPARING" or any(self.conn.execute(sql,(supersede,)).fetchone() for sql in (
+                    "SELECT 1 FROM oic_runs WHERE prep=? LIMIT 1",
+                    "SELECT 1 FROM oic_observations WHERE prep=? LIMIT 1",
+                    "SELECT 1 FROM oic_requests WHERE prep=? AND (status NOT IN ('PENDING','STANDBY','REPLACED') OR attempts>0 OR response_path IS NOT NULL) LIMIT 1")):
+                    raise ValueError("Interrupted plan contains extraction history; restore its settings")
             self.conn.execute("INSERT INTO oic_preparations(id,catalog_hash,status,created_at,summary_json) VALUES(?,?,'PREPARING',?,?)",
                               (prep,fingerprint,time.time(),canonical(summary or {})))
-            for table,columns in (
-                ("oic_cubes","cube,profile_json"),
-                ("oic_fields","cube,field_id,field_json"),
-                ("oic_dimensions","cube,hierarchy,status,metadata_json"),
-                ("oic_levels","cube,hierarchy,level,metadata_json"),
-                ("oic_members","cube,hierarchy,unique_name,caption,parent,level,metadata_json"),
-                ("oic_measures","cube,measure,metadata_json"),
-                ("oic_profiles","cube,profile,metadata_json"),
-            ):
-                where=" AND profile LIKE 'DISCOVERY_METADATA:%'" if table=="oic_profiles" else ""
-                args=[prep,source]
-                if scope is not None:
-                    where+=" AND cube IN ("+",".join("?" for _ in scope)+")"
-                    args.extend(scope)
-                self.conn.execute(f"INSERT INTO {table}(prep,{columns}) SELECT ?,{columns} FROM {table} WHERE prep=?"+where,args)
-            return dict(self.conn.execute("SELECT * FROM oic_preparations WHERE id=?",(prep,)).fetchone())
+            for cube,src in sources.items():
+                row=self.conn.execute("""SELECT 1 FROM oic_cubes c JOIN oic_preparations p ON p.id=c.prep
+                    WHERE c.prep=? AND c.cube=? AND p.status IN ('READY','PREPARING')""",(src,cube)).fetchone()
+                if not row:
+                    raise ValueError(f"{cube}: saved inventory missing")
+                for table,columns in (
+                    ("oic_cubes","cube,profile_json"),
+                    ("oic_fields","cube,field_id,field_json"),
+                    ("oic_dimensions","cube,hierarchy,status,metadata_json"),
+                    ("oic_levels","cube,hierarchy,level,metadata_json"),
+                    ("oic_members","cube,hierarchy,unique_name,caption,parent,level,metadata_json"),
+                    ("oic_measures","cube,measure,metadata_json"),
+                    ("oic_profiles","cube,profile,metadata_json"),
+                ):
+                    where=" AND profile LIKE 'DISCOVERY_METADATA:%'" if table=="oic_profiles" else ""
+                    self.conn.execute(f"INSERT INTO {table}(prep,{columns}) SELECT ?,{columns} FROM {table} WHERE prep=? AND cube=?"+where,(prep,src,cube))
+            if supersede:
+                self.conn.execute("UPDATE oic_preparations SET status='STALE' WHERE id=?",(supersede,))
+            return self.get_preparation(prep)
 
     def get_preparation(self, prep):
         row = self.conn.execute("SELECT * FROM oic_preparations WHERE id=?", (prep,)).fetchone()
@@ -590,13 +608,41 @@ class OICDatabase:
                      r["mdx"],r["payload"],digest(r["payload"]),r["timeout"],r["potential_cells"]))
             self.conn.execute("UPDATE oic_requests SET status='REPLACED' WHERE id=?",(parent["id"],))
 
-    def retry_failed(self,prep):
-        with self.transaction():
+    def retry_failed(self,prep,*,in_transaction=False,timeout=None,previous_timeout=None):
+        """Explicit planning recovery; preserve identity and bounded timeout policy."""
+        def update():
+            count=0
             for prefix in ("NETWORK_ERROR","DNS_ERROR","CONNECTION_RESET","AUTH_TOKEN_EXPIRED",
                            "INVALID_XML","DATABASE_BUSY","DATABASE_WRITE_ERROR","STORAGE_ERROR",
                            "DISK_FULL","RATE_LIMITED","SERVER_UNAVAILABLE"):
-                self.conn.execute("""UPDATE oic_requests SET status='RETRY',attempts=0,available_at=0
-                    WHERE prep=? AND status='FAILED' AND error LIKE ?""",(prep,prefix+"%"))
+                count+=self.conn.execute("""UPDATE oic_requests SET status='RETRY',attempts=0,available_at=0
+                    WHERE prep=? AND status='FAILED' AND error LIKE ?""",(prep,prefix+"%")).rowcount
+            if timeout is not None:
+                for row in self.conn.execute("""SELECT id,timeout,scope_json FROM oic_requests WHERE prep=?
+                    AND status='FAILED' AND error LIKE 'RESPONSE_TIMEOUT:%'""",(prep,)).fetchall():
+                    scope=json.loads(row["scope_json"])
+                    if len(scope["members"])!=1:
+                        continue
+                    target=max(120,timeout) if timeout<=600 else 120
+                    if row["timeout"]>=120 and not (previous_timeout is not None and timeout>previous_timeout and timeout<=600):
+                        continue
+                    if target<=row["timeout"]:
+                        continue
+                    scope["timeout"]=target
+                    count+=self.conn.execute("""UPDATE oic_requests SET status='RETRY',timeout=?,scope_json=?,
+                        attempts=0,available_at=0 WHERE id=? AND status='FAILED'""",
+                        (target,canonical(scope),row["id"])).rowcount
+            return count
+        if in_transaction:
+            return update()
+        with self.transaction():
+            return update()
+
+    def coverage_by_job(self,prep):
+        return {row[0]:(row[1],row[2]) for row in self.conn.execute("""SELECT job,
+            sum(potential_cells),sum(CASE WHEN status IN ('COMMITTED','EMPTY') THEN potential_cells ELSE 0 END)
+            FROM oic_requests WHERE prep=? AND status NOT IN ('STANDBY','REPLACED','PROBE','PROBE_FAILED')
+            GROUP BY job""",(prep,))}
 
     def apply_plan_settings(self, prep, settings, *, replacements=None, retire=(), job_id=None):
         """Change one idle plan atomically; never touch successful requests."""
@@ -609,6 +655,7 @@ class OICDatabase:
             if self.conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND (status='NEEDS_REPREPARE' OR error LIKE 'SOURCE_VERSION_CHANGED%')", (prep,)).fetchone():
                 raise RuntimeError("Source or request scope requires review before replan")
             before = self.coverage(prep)
+            before_jobs = self.coverage_by_job(prep)
             summary = json.loads(current["summary_json"])
             old = summary["plan_settings"]
             jobs = self.conn.execute("SELECT id,scope_json FROM oic_jobs WHERE prep=?", (prep,)).fetchall()
@@ -646,11 +693,12 @@ class OICDatabase:
                 scope["timeout"]=new_timeout
                 self.conn.execute("UPDATE oic_requests SET scope_json=?,timeout=? WHERE id=?",
                                   (canonical(scope),new_timeout,rid))
+            recovered=self.retry_failed(prep,in_transaction=True,timeout=settings["timeout"],previous_timeout=old["timeout"])
             after = self.coverage(prep)
-            if before != after:
+            if before != after or before_jobs != self.coverage_by_job(prep):
                 raise RuntimeError("Replan changed planned or covered cells; rolled back")
             summary.update(job_id=job_id or summary.get("job_id"),plan_settings=settings,coverage=after,requests=self.progress(prep),
-                           recommended_concurrency=settings["workers"])
+                           recommended_concurrency=settings["workers"],recovered_requests=recovered)
             self.finalize_preparation(prep,"READY",summary,settings["workers"])
         return summary
 

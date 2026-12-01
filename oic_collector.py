@@ -3240,6 +3240,11 @@ def launch_terminal_ui(args, return_app: bool = False):
                 "Expiry       Server controlled"
             )
             cookie_content.append(f"\nAuto Auth ENABLED | Re-logins {auth.get('relogin_count',0)} | Last {stamp('last_login')}")
+            cookie_content.append(f"\nAttempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)}")
+            if auth.get("next_retry_at"):
+                cookie_content.append(f"\nNext retry   {max(0,int(auth['next_retry_at']-time.time()))}s")
+            if auth.get("last_failure_reason"):
+                cookie_content.append(f"\nLast failure {auth['last_failure_reason']}")
 
             if self.cookie_message:
                 cookie_content.append(
@@ -3351,7 +3356,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         def action_auto_auth(self):
             from oic_all_dim import AUTH_RETRY_PATH,auth_status
             if self.busy or self.active_run is not None:
-                if auth_status().get("state")=="WAITING_AUTH":
+                if not self.stop_event.is_set() and auth_status().get("state") in ("WAITING_AUTH","AUTH_RETRY_WAIT"):
                     AUTH_RETRY_PATH.touch()
                     self.info("AUTH | Retry requested")
                 return
@@ -3379,7 +3384,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.info("AUTH | "+("Login completed" if not error else error),"success" if not error else "warning")
 
         def sync_runtime_credentials(self):
-            from oic_all_dim import credential_values,auth_status,jwt_exp
+            from oic_all_dim import credential_values,auth_status,jwt_exp,AUTH_RECOVERY_STATES
             status=auth_status()
             active=self.busy or self.active_run is not None or self.catalog_running
             if active or not self.dirty:
@@ -3394,7 +3399,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.last_env_signature=signature
                     self.dirty=False
                     self.cookie_state="NOT CHECKED" if cookie else "MISSING"
-                if status.get("state") in ("REFRESHING","RELOGIN_RUNNING","WAITING_AUTH","ERROR","STOPPED"):
+                if status.get("state") in ("REFRESHING",*AUTH_RECOVERY_STATES,"ERROR","STOPPED"):
                     self.auth_operation=status["state"]
                     self.cookie_state=status.get("cookie_status","NOT CHECKED")
                 elif status.get("cookie_status")=="VALID" and status.get("expires")==jwt_exp(self.token_value()):
@@ -3408,7 +3413,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.last_auth_event=event
                     self.info("AUTH | "+status.get("state","IDLE"))
             self.query_one("#auto_auth",Button).disabled=(self.auth_check_running or
-                (active and status.get("state")!="WAITING_AUTH"))
+                (active and (self.stop_event.is_set() or status.get("state") not in ("WAITING_AUTH","AUTH_RETRY_WAIT"))))
             self.refresh_auth_cards()
 
         def watch_env_file(self) -> None:
@@ -3957,7 +3962,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             state="STOPPING" if self.stop_event.is_set() or run["stop"] else "RUNNING" if run["barrier"] else "STARTING"
             if run["state"]!="RUNNING":
                 state=run["state"]
-            elif snapshot.get("auth",{}).get("state") in ("REFRESHING","RELOGIN_RUNNING","WAITING_AUTH"):
+            elif state=="RUNNING" and snapshot.get("auth",{}).get("state") in ("REFRESHING","RELOGIN_RUNNING","AUTH_VALIDATING","AUTH_RETRY_WAIT","WAITING_AUTH","AUTH_RECOVERED"):
                 state=snapshot["auth"]["state"]
             export=t.get("excel_export",{})
             if export.get("status")=="EXPORTING":
@@ -5157,7 +5162,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             snapshot=None
             try:
                 from oic_verify_fields import OICClient as VerifyClient, verify_saved_catalog, safe_error
-                from oic_all_dim import ensure_shared_auth,recover_session,is_session_error,credential_values
+                from oic_all_dim import ensure_shared_auth,recover_session,needs_auth_recovery,credential_values
                 cookie,token=ensure_shared_auth("AH",self.stop_event.is_set)
                 client=VerifyClient(cookie,token)
                 client.shared_auth=True
@@ -5193,7 +5198,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                                 except Exception as exc:
                                     if self.stop_event.is_set():
                                         return
-                                    if is_session_error(exc):
+                                    if needs_auth_recovery(exc,client.token):
                                         cookie,token=recover_session(self.stop_event.is_set)
                                         client.close()
                                         client=VerifyClient(cookie,token)

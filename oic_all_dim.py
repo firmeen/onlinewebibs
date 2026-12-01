@@ -2804,6 +2804,180 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None
     return code
 
 
+def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None):
+    """Export all web fields and saved members without authentication or HTTP."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.utils import get_column_letter
+    from oic_all_dim_prepare import classify_fields, inventory_fingerprint, inventory_checkpoint
+    destination=Path(destination or PROJECT_ROOT/"output"/"catalog"/"OIC_CATALOG.xlsx")
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    temp=destination.with_name(destination.stem+"."+uuid.uuid4().hex+".tmp.xlsx")
+    conn=None
+    wb=Workbook()
+    wb.remove(wb.active)
+    headers=[
+        ("01 สรุปภาพรวม",["ประเภทประกันภัย","ชนิดปี","สถานะ Cube","จำนวนฟิลด์ทั้งหมด","จำนวนมุมมอง","จำนวนข้อมูล","รองรับ","ไม่รองรับ","ยังไม่ทราบการรองรับ","Verified","Unverified","Mapped","พร้อมใช้งาน","จำนวนมุมมองที่เก็บสมาชิกครบ","จำนวนสมาชิกที่คาดไว้","จำนวนสมาชิกที่เก็บได้","ความครบถ้วนของสมาชิก (%)"]),
+        ("02 มุมมอง (Dimensions)",["ประเภทประกันภัย","ชนิดปี","กลุ่มมุมมอง","ชื่อมุมมอง","สถานะ Cube","สถานะการรองรับ","สถานะการตรวจสอบ","พร้อมใช้งาน","จำนวนสมาชิกที่คาดไว้","จำนวนสมาชิกที่เก็บได้","สถานะสมาชิก","หมายเหตุ"]),
+        ("03 ข้อมูล (Measures)",["ประเภทประกันภัย","ชนิดปี","กลุ่มข้อมูล","ชื่อข้อมูล","สถานะ Cube","สถานะการรองรับ","สถานะการตรวจสอบ","พร้อมใช้งาน","ประเภทข้อมูล","รูปแบบการรวม","หน่วย","หมายเหตุ"]),
+        ("04 สมาชิก (Members)",["ประเภทประกันภัย","ชนิดปี","กลุ่มมุมมอง","ชื่อมุมมอง","รายการ","รายการแม่","ระดับ","ประเภทรายการ","สถานะสมาชิก"])]
+    sheets=[]
+    for name,columns in headers:
+        ws=wb.create_sheet(name)
+        ws.append(columns)
+        sheets.append(ws)
+
+    def check():
+        if stop and stop():
+            raise RuntimeError("Catalog export stopped")
+
+    def append(ws,values):
+        if ws.max_row>=1048576:
+            raise RuntimeError("Catalog exceeds Excel row limit; original file retained")
+        ws.append(values)
+        # Captions are literal text, never Excel formulas.
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value,str):
+                cell.data_type="s"
+
+    def clean_note(value):
+        # Do not expose technical names, credentials, payloads or raw server errors.
+        if not value:
+            return None
+        return "มีรายละเอียดการตรวจสอบใน Catalog เดิม"
+
+    try:
+        if DB_PATH.is_file():
+            conn=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=10)
+            conn.row_factory=sqlite3.Row
+            conn.execute("BEGIN")
+            candidates=conn.execute("""SELECT id FROM oic_preparations WHERE catalog_hash=?
+                AND status IN ('READY','PREPARING') ORDER BY created_at DESC""",
+                (inventory_fingerprint(catalogs),)).fetchall()
+        else:
+            candidates=[]
+        for cube,(profile,catalog,fields) in catalogs.items():
+            check()
+            if on_progress:
+                on_progress(f"EXPORT CATALOG / {cube}")
+            code,kind=cube.split("/")
+            availability=profile["availability"]
+            cube_status="UNAVAILABLE" if availability=="NOT_AVAILABLE" else availability
+            dimensions,measures=classify_fields(fields)
+            # Use one compatible snapshot per cube, not the sum of copied J inventories.
+            prep=None
+            best=-1
+            checkpoints={}
+            if conn:
+                for row in candidates:
+                    pid=row["id"]
+                    if conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND cube=? AND error LIKE 'SOURCE_VERSION_CHANGED%' LIMIT 1",(pid,cube)).fetchone():
+                        continue
+                    cp={h:inventory_checkpoint(conn,pid,cube,h) for h in dimensions}
+                    score=sum(v["status"] in ("COMPLETE","EMPTY") for v in cp.values())
+                    if score>best or (score==best and sum(v["saved"] for v in cp.values())>sum(v["saved"] for v in checkpoints.values())):
+                        best,prep,checkpoints=score,pid,cp
+            counts={k:0 for k in ("SUPPORTED","UNSUPPORTED","UNKNOWN","VERIFIED","UNVERIFIED","MAPPED","READY")}
+            by_h={}
+            for field in fields:
+                typ=field["type"]
+                mdx=field.get("mdx")
+                status=field.get("status")
+                support="SUPPORTED" if status=="VERIFIED" else "UNSUPPORTED" if status=="UNSUPPORTED" else "UNKNOWN"
+                verification=status if status in ("VERIFIED","MAPPED","UNVERIFIED") else (
+                    field.get("reported_status") if field.get("reported_status") in ("VERIFIED","MAPPED","UNVERIFIED") else "UNKNOWN")
+                eligible=mdx in (dimensions if typ=="DIMENSION" else measures)
+                ready=availability=="AVAILABLE" and eligible
+                counts[support]+=1
+                if verification in counts:
+                    counts[verification]+=1
+                counts["READY"]+=int(ready)
+                caption=field.get("caption") or field.get("display")
+                group=field.get("group_dimension") or field.get("dimension")
+                details=field.get("details") or {}
+                row=[code,kind,group,caption,cube_status,support,verification,"YES" if ready else "NO"]
+                note=clean_note(field.get("mapping_reason"))
+                if typ=="DIMENSION":
+                    cp=checkpoints.get(mdx)
+                    append(sheets[1],row+[cp["expected"] if cp else None,cp["saved"] if cp else None,
+                                           cp["status"] if cp else "UNKNOWN",note])
+                    if mdx in dimensions:
+                        by_h.setdefault(mdx,(group,caption))
+                else:
+                    saved={}
+                    if conn and prep and mdx:
+                        meta=conn.execute("SELECT metadata_json FROM oic_measures WHERE prep=? AND cube=? AND measure=?",
+                                          (prep,cube,mdx)).fetchone()
+                        if meta:
+                            saved=json.loads(meta[0]).get("live_metadata") or {}
+                    append(sheets[2],row+[saved.get("DATA_TYPE") or details.get("DATATYPE"),
+                        details.get("SUMMARYTYPE") or saved.get("MEASURE_AGGREGATOR"),
+                        details.get("UNIT") or saved.get("UNIT"),note])
+            expected=sum(v["expected"] for v in checkpoints.values()) if checkpoints and all(v["expected"] is not None for v in checkpoints.values()) else None
+            saved_count=sum(v["saved"] for v in checkpoints.values()) if prep else None
+            percentage=saved_count/expected if expected and saved_count is not None else None
+            append(sheets[0],[code,kind,cube_status,len(fields),sum(f["type"]=="DIMENSION" for f in fields),
+                sum(f["type"]=="MEASURE" for f in fields),counts["SUPPORTED"],counts["UNSUPPORTED"],counts["UNKNOWN"],
+                counts["VERIFIED"],counts["UNVERIFIED"],counts["MAPPED"],counts["READY"],
+                sum(v["status"] in ("COMPLETE","EMPTY") for v in checkpoints.values()),expected,saved_count,percentage])
+            if conn and prep:
+                for h,(group,caption) in by_h.items():
+                    check()
+                    for r in conn.execute("""SELECT m.caption,p.caption AS parent_caption,m.metadata_json,l.metadata_json AS level_json
+                        FROM oic_members m LEFT JOIN oic_members p ON p.prep=m.prep AND p.cube=m.cube
+                        AND p.hierarchy=m.hierarchy AND p.unique_name=m.parent
+                        LEFT JOIN oic_levels l ON l.prep=m.prep AND l.cube=m.cube
+                        AND l.hierarchy=m.hierarchy AND l.level=m.level
+                        WHERE m.prep=? AND m.cube=? AND m.hierarchy=? ORDER BY m.unique_name""",(prep,cube,h)):
+                        m=json.loads(r["metadata_json"])
+                        level=json.loads(r["level_json"] or "{}")
+                        typ="ALL" if m.get("is_all_member") else "CALCULATED" if m.get("is_calculated_member") else m.get("member_type")
+                        append(sheets[3],[code,kind,group,caption,r["caption"],r["parent_caption"],
+                            level.get("LEVEL_CAPTION") or m.get("level_number"),typ,checkpoints[h]["status"]])
+        sheets[0].column_dimensions["Q"].width=28
+        for i in range(2,sheets[0].max_row+1):
+            sheets[0].cell(i,17).number_format="0.00%"
+        palette={"AVAILABLE":"D9EAD3","SUPPORTED":"D9EAD3","VERIFIED":"D9EAD3","YES":"D9EAD3","COMPLETE":"D9EAD3","EMPTY":"D9EAD3",
+                 "MAPPED":"FFF2CC","UNVERIFIED":"FFF2CC","UNKNOWN":"FFF2CC","PENDING":"FFF2CC",
+                 "UNSUPPORTED":"F4CCCC","UNAVAILABLE":"F4CCCC","FAILED":"F4CCCC","NO":"F4CCCC"}
+        for ws in sheets:
+            check()
+            ws.freeze_panes="A2"
+            ws.auto_filter.ref=ws.dimensions
+            ws.sheet_view.showGridLines=False
+            for cell in ws[1]:
+                cell.fill=PatternFill("solid",fgColor="17365D")
+                cell.font=Font(color="FFFFFF",bold=True)
+                cell.alignment=Alignment(wrap_text=True,vertical="center")
+            ws.row_dimensions[1].height=36
+            for idx,col in enumerate(ws.iter_cols(),1):
+                width=max(len(str(c.value or "")) for c in col)
+                ws.column_dimensions[get_column_letter(idx)].width=max(15,min(48,width+4))
+            for row in ws.iter_rows(min_row=2):
+                if row[0].row%2==0:
+                    for cell in row:
+                        cell.fill=PatternFill("solid",fgColor="EEF3F9")
+            if ws.max_row>1:
+                status_cols={sheets[0].title:(3,),sheets[1].title:(5,6,7,8,11),
+                             sheets[2].title:(5,6,7,8),sheets[3].title:(9,)}[ws.title]
+                for idx in status_cols:
+                    letter=get_column_letter(idx)
+                    for label,color in palette.items():
+                        ws.conditional_formatting.add(f"{letter}2:{letter}{ws.max_row}",
+                            CellIsRule(operator="equal",formula=['"'+label+'"'],fill=PatternFill("solid",fgColor=color)))
+        check()
+        wb.save(temp)
+        check()
+        os.replace(temp,destination)
+        return {"path":str(destination),"sheets":{ws.title:ws.max_row-1 for ws in sheets}}
+    finally:
+        if conn:
+            conn.close()
+        wb.close()
+        temp.unlink(missing_ok=True)
+
+
 def select_execution_plan(db,catalogs,prep_id=None):
     from oic_all_dim_prepare import inventory_fingerprint
     if prep_id:

@@ -2567,6 +2567,13 @@ def launch_terminal_ui(args, return_app: bool = False):
                         raise ValueError("Prepared job scope cannot change; create a new job")
                     if any(j["job_id"]!=self.edit_id and job_config_identity(j["config"])==job_config_identity(config) for j in data["jobs"]):
                         raise ValueError("Duplicate job configuration")
+                    overlap=[j["job_id"] for j in data["jobs"] if j["job_id"]!=self.edit_id
+                             and set(j["config"].get("scope") or self.available)&set(config["scope"])]
+                    if overlap and getattr(self,"overlap_confirmation",None)!=job_config_identity(config):
+                        self.overlap_confirmation=job_config_identity(config)
+                        self.query_one("#job_designer_error",Static).update(
+                            "Scope overlaps "+", ".join(overlap)+". New J is independent and may collect duplicate data. Press APPLY again to confirm.")
+                        return
                     now=datetime.now(timezone.utc).isoformat()
                     if old:
                         if old["config"]==config:
@@ -4235,9 +4242,13 @@ def launch_terminal_ui(args, return_app: bool = False):
                             jid=job["job_id"]
                             prep=job["preparation_id"]
                             self.call_from_thread(self.job_operation_started,jid,"START COLLECTION")
-                            if db.coverage(prep)["percent"]==100 and db.all_work_finished(prep):
-                                result=0
-                                continue
+                            coverage=db.coverage(prep)
+                            if coverage["planned"]>0 and coverage["covered"]==coverage["planned"] and db.all_work_finished(prep):
+                                saved=db.get_preparation(prep)
+                                export=json.loads(saved["summary_json"]).get("excel_export",{})
+                                if export.get("status")=="SAVED":
+                                    result=0
+                                    continue
                             result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
                                 on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
                             if result or self.stop_event.is_set() or db.active_runs():
@@ -5105,7 +5116,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.info(f"Job Designer launch failed: {exc}","error")
 
         def action_prepare_pending_jobs(self):
-            if self.busy or self.catalog_running or self.active_run is not None:
+            if self.busy or self.catalog_running or self.active_run is not None or self.auth_check_running:
                 return
             try:
                 pending=[j for j in read_applied_jobs()["jobs"] if j["status"]=="PENDING"]
@@ -5169,6 +5180,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         def job_operation_started(self,jid,state):
             self.active_job_id=jid
+            if state=="START COLLECTION":
+                self.all_collection_snapshot=None
             self.query_one("#status",Static).update(f"{jid} / {state}")
             self.update_pending_job_summary()
 
@@ -5183,7 +5196,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.info(error,"warning")
 
         def action_export_catalog(self):
-            if self.busy or self.catalog_running or self.active_run is not None:
+            if self.busy or self.catalog_running or self.active_run is not None or self.auth_check_running:
                 return
             if not any(fields for _,_,fields in self.catalog_snapshot.values()):
                 self.info("CATALOG REQUIRED","warning")
@@ -5260,8 +5273,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one("#applied_title", Static).update(
                 f"APPLIED — {len(self.applied_queries)} QUERY / {len(ready)} JOB")
             self.query_one("#selected_query_summary", Static).update(
-                "APPLY creates tasks; START executes the prepared batch. "
-                "Duplicate checks use only this list.")
+                "RUN QUERIES: Q | START COLLECTION: J | RESUME: selected item")
 
         def query_config(self) -> dict:
             if not self.applied_queries:
@@ -5953,7 +5965,15 @@ def launch_terminal_ui(args, return_app: bool = False):
                                if (p / "batch_config.json").is_file()),
                               reverse=True) if runs_dir.is_dir() else []
             if qid:
-                eligible=[p for p in eligible if any(q.get("query_id")==qid for q in json.loads((p/"batch_config.json").read_text(encoding="utf-8")).get("queries",[]))]
+                matches=[]
+                for candidate in eligible:
+                    try:
+                        config=json.loads((candidate/"batch_config.json").read_text(encoding="utf-8"))
+                        if any(q.get("query_id")==qid for q in config.get("queries",[])):
+                            matches.append(candidate)
+                    except (OSError,ValueError,TypeError):
+                        continue
+                eligible=matches
             path = self.last_run_path if self.last_run_path in eligible else (eligible[0] if eligible else None)
             if path is None:
                 self.info("No previous batch to resume.", "warning")

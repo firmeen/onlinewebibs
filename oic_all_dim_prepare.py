@@ -817,7 +817,7 @@ def compatible_inventory(db,catalogs,selected):
         if not saved_scope_matches(db.conn,row["id"],selected):
             continue
         prep=row["id"]
-        if db.conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND error LIKE 'SOURCE_VERSION_CHANGED%' LIMIT 1",(prep,)).fetchone():
+        if any(r[0] in selected for r in db.conn.execute("SELECT DISTINCT cube FROM oic_requests WHERE prep=? AND error LIKE 'SOURCE_VERSION_CHANGED%'",(prep,))):
             continue
         snapshot=inventory_summary(db.conn,selected,prep)
         if all(len(c["hierarchies"])==c["total"] and all(h["status"] in ("COMPLETE","EMPTY")
@@ -863,6 +863,7 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
     """Repage only unsaved coordinates. Successful and replayable rows are fixed."""
     import uuid
     generation=uuid.uuid4().hex
+    old_timeout=json.loads(db.get_preparation(prep)["summary_json"])["plan_settings"]["timeout"]
     replacements,retire=[],[]
     for job,cube,raw in db.conn.execute(
             "SELECT id,cube,scope_json FROM oic_jobs WHERE prep=? ORDER BY json_extract(scope_json,'$.job_index')",(prep,)):
@@ -882,7 +883,7 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
             has_raw=(bool(r["response_path"]) or
                      any(folder.glob(r["payload_hash"][:16]+".*.xml")) or
                      any(legacy.glob(r["payload_hash"]+".*.xml")))
-            if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw:
+            if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw or r["timeout"]>old_timeout:
                 fixed.append(json.loads(r["scope_json"]))
             else:
                 retiring.add(r["id"])

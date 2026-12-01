@@ -421,6 +421,13 @@ def inventory_summary(conn,catalogs,prep=None):
         row=matching_preparation(conn,catalogs)
         if row:
             prep=row["id"]
+        else:
+            # A managed job may be the only saved inventory after legacy adoption.
+            row=conn.execute("""SELECT id FROM oic_preparations WHERE catalog_hash=?
+                AND status IN ('READY','PREPARING') ORDER BY created_at DESC LIMIT 1""",
+                (inventory_fingerprint(catalogs),)).fetchone()
+            if row:
+                prep=row[0]
     cubes={}
     eligible={}
     for cube,(profile,catalog,fields) in catalogs.items():
@@ -585,7 +592,10 @@ def request_record(prep,job,cube,profile,scope,timeout,status="PENDING",parent=N
     mdx=build_mdx(profile,scope)
     payload=build_soap(profile,mdx)
     identity={k:scope[k] for k in ("hierarchy","year_hierarchy","members","years","measures")}
-    rid=digest([prep,cube,job,identity,parent,"PROBE" if status=="PROBE" else "EXTRACT",scope.get("probe_kind")])
+    parts=[prep,cube,job,identity,parent,"PROBE" if status=="PROBE" else "EXTRACT",scope.get("probe_kind")]
+    if scope.get("replan_generation"):
+        parts.append(scope["replan_generation"])
+    rid=digest(parts)
     return {"id":rid,"prep":prep,"job":job,"cube":cube,"scope":scope,"mdx":mdx,
             "payload":payload,"timeout":timeout,"potential_cells":potential(scope),
             "status":status,"parent":parent}
@@ -787,10 +797,25 @@ def selected_cubes(catalogs,settings):
     return result
 
 
+def saved_scope_matches(conn,prep,catalogs):
+    """Compare only selected executable web fields, using saved cube snapshots."""
+    stored={}
+    for cube in catalogs:
+        row=conn.execute("SELECT profile_json FROM oic_cubes WHERE prep=? AND cube=?",(prep,cube)).fetchone()
+        if not row:
+            return False
+        fields=[json.loads(r[0]) for r in conn.execute("SELECT field_json FROM oic_fields WHERE prep=? AND cube=?",(prep,cube))]
+        if any(f.get("source")!="GETSTRUCTURE" for f in fields):
+            return False
+        stored[cube]=(json.loads(row[0]),{},fields)
+    return inventory_fingerprint(stored)==inventory_fingerprint(catalogs)
+
+
 def compatible_inventory(db,catalogs,selected):
-    fingerprint=inventory_fingerprint(catalogs)
-    for row in db.conn.execute("""SELECT * FROM oic_preparations WHERE catalog_hash=?
-        AND status IN ('READY','PREPARING') ORDER BY created_at DESC""",(fingerprint,)):
+    for row in db.conn.execute("""SELECT * FROM oic_preparations
+        WHERE status IN ('READY','PREPARING') ORDER BY created_at DESC"""):
+        if not saved_scope_matches(db.conn,row["id"],selected):
+            continue
         prep=row["id"]
         if db.conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND error LIKE 'SOURCE_VERSION_CHANGED%' LIMIT 1",(prep,)).fetchone():
             continue
@@ -836,6 +861,8 @@ def page_scopes(scope):
 
 def replan_remaining_requests(db,prep,settings,output,emit=None):
     """Repage only unsaved coordinates. Successful and replayable rows are fixed."""
+    import uuid
+    generation=uuid.uuid4().hex
     replacements,retire=[],[]
     for job,cube,raw in db.conn.execute(
             "SELECT id,cube,scope_json FROM oic_jobs WHERE prep=? ORDER BY json_extract(scope_json,'$.job_index')",(prep,)):
@@ -844,6 +871,7 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
         scope.update({k:v for k,v in settings.items() if k!="scope"})
         scope["worker_id"]=(scope["job_index"]-1)%settings["workers"]+1
         fixed=[]
+        retiring=set()
         for row in db.conn.execute("""SELECT * FROM oic_requests WHERE prep=? AND job=?
             AND status NOT IN ('REPLACED','STANDBY','PROBE','PROBE_FAILED')""",(prep,job)):
             r=dict(row)
@@ -857,7 +885,7 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
             if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw:
                 fixed.append(json.loads(r["scope_json"]))
             else:
-                retire.append(r["id"])
+                retiring.add(r["id"])
         # Pages partition the original job scope. Subtract the disjoint fixed
         # rectangles from each page, preserving the original hierarchy and axes.
         profile=db.profile(prep,cube)
@@ -868,7 +896,17 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
                 if not remaining:
                     break
             for part in remaining:
-                replacements.append(request_record(prep,job,cube,profile,part,settings["timeout"]))
+                record=request_record(prep,job,cube,profile,part,settings["timeout"])
+                existing=db.get_request(record["id"])
+                if existing and record["id"] in retiring:
+                    # Exact same pending scope: retain ID and attempts.
+                    retiring.remove(record["id"])
+                    continue
+                if existing:
+                    # Never revive a replaced parent with historical split children.
+                    record=request_record(prep,job,cube,profile,dict(part,replan_generation=generation),settings["timeout"])
+                replacements.append(record)
+        retire.extend(sorted(retiring))
     return replacements,retire
 
 
@@ -876,19 +914,19 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
     """Offline planning for a named J, with a stable preparation reference."""
     selected=selected_cubes(catalogs,settings)
     settings=dict(settings,scope=list(selected))
-    fingerprint=inventory_fingerprint(catalogs)
+    fingerprint=inventory_fingerprint(selected)
     current=db.get_preparation(prep_id) if prep_id else None
     if prep_id and not current:
         raise ValueError("Saved preparation does not exist")
     if not current:
-        rows=db.conn.execute("""SELECT * FROM oic_preparations WHERE catalog_hash=?
-            AND json_extract(summary_json,'$.job_id')=? ORDER BY created_at DESC""",(fingerprint,job_id)).fetchall()
+        rows=db.conn.execute("""SELECT * FROM oic_preparations WHERE status IN ('READY','PREPARING')
+            AND json_extract(summary_json,'$.job_id')=? ORDER BY created_at DESC""",(job_id,)).fetchall()
         if len(rows)>1:
             raise ValueError("Ambiguous job preparation; explicit ID required")
         current=dict(rows[0]) if rows else None
     if current:
         summary=json.loads(current["summary_json"])
-        if current["catalog_hash"]!=fingerprint or summary.get("job_id") not in (None,job_id):
+        if not saved_scope_matches(db.conn,current["id"],selected) or summary.get("job_id") not in (None,job_id):
             raise ValueError("Job preparation does not match current catalog")
         old=normalize_settings(summary.get("plan_settings"))
         old_scope=old.get("scope") or [k for k,(p,_,_) in catalogs.items() if p["availability"]=="AVAILABLE"]
@@ -912,7 +950,7 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
         source=compatible_inventory(db,catalogs,selected)
         initial={"preparation":None,"job_id":job_id,"scope":"WEB_ONLY",
                  "planner_version":PLANNER_VERSION,"plan_policy":PLAN_POLICY,"plan_settings":settings}
-        current=db.clone_inventory(source["id"],fingerprint,summary=initial)
+        current=db.clone_inventory(source["id"],fingerprint,summary=initial,scope=list(selected))
         prep=current["id"]
     jobs=[]
     cube_summary={}

@@ -2731,11 +2731,11 @@ def launch_terminal_ui(args, return_app: bool = False):
         Button:focus { background: #416778; color: #ffffff; }
         Button:disabled { opacity: 0.45; }
         #brand_row Button { width: auto; margin-left: 1; }
-        #auth_row { height: auto; min-height: 5; margin-top: 1; }
-        .auth_panel { width: 1fr; height: auto; min-height: 5; padding: 0 1;
+        #auth_row { height: 8; margin-top: 1; }
+        .auth_panel { width: 1fr; height: 1fr; padding: 0 1;
                       background: #16232e; border: solid #304352; }
         #auth_row .auth_panel { margin-right: 1; }
-        #auth_action { width: 1fr; margin-right: 0; }
+        #auth_row #auth_action { margin-right: 0; }
         .auth_heading, .section_title { height: 1; color: #c9b996; text-style: bold; }
         .auth_content { height: auto; color: #d5e1e6; }
         #auto_auth { width: 1fr; }
@@ -2758,7 +2758,6 @@ def launch_terminal_ui(args, return_app: bool = False):
         #categories, #catalog_panel, #summary { display: none; }
         .actions { height: 3; }
         .actions Button { width: 1fr; margin-right: 1; }
-        .actions Button:last-child { margin-right: 0; }
         .section { height: auto; margin-top: 1; padding: 0 1 1;
                    border: solid #304352; background: #101a22; }
         #catalog_status, #member_status { height: auto; color: #aebdc6; }
@@ -2955,7 +2954,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 with Vertical(id="progress_panel",classes="section"):
                     yield Static("04 / OPERATION & COLLECTION MONITOR",classes="section_title")
                     yield Static("READY / Waiting for user action",id="status",markup=False)
-                    yield Static("WORKERS — | SPEED — | ETA —",id="collection_metrics",markup=False)
+                    yield Static("WORKER SLOTS — | SPEED — | ETA —",id="collection_metrics",markup=False)
                     yield ProgressBar(total=100,show_eta=False,show_percentage=True,id="progress")
                     with Horizontal(id="monitor_actions"):
                         yield Button("STOP",id="stop")
@@ -4826,16 +4825,29 @@ def launch_terminal_ui(args, return_app: bool = False):
             for name in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
                 self.query_one("#"+name,Button).disabled=locked or not entry or (name=="edit_selected" and not entry[0].startswith("J"))
             self.query_one("#resume_run",Button).disabled=locked or not entry or not entry[1]
+            self.query_one("#run_queries",Button).disabled=locked or not self.applied_queries
+            self.query_one("#start",Button).disabled=locked or not any(j["status"]=="READY" for j in self.applied_jobs)
+            self.query_one("#job_plan",Button).disabled=locked or not any(j["status"]=="PENDING" for j in self.applied_jobs)
+            if not entry:
+                self.active_selection_id=None
+
+        def choose_job_item(self,listing,option):
+            if not option or not option.id:
+                return
+            self.active_selection_id=option.id
+            other_id="pending_job_list" if listing.id=="applied_query_list" else "applied_query_list"
+            other=self.query_one("#"+other_id,OptionList)
+            with other.prevent(OptionList.OptionHighlighted):
+                other.highlighted=None
+            self.refresh_selection_actions()
 
         def on_option_list_option_highlighted(self,event:OptionList.OptionHighlighted):
             if event.option_list.id in ("applied_query_list","pending_job_list") and event.option_list.has_focus:
-                self.active_selection_id=event.option.id
-                self.refresh_selection_actions()
+                self.choose_job_item(event.option_list,event.option)
 
         def on_option_list_option_selected(self,event:OptionList.OptionSelected):
             if event.option_list.id in ("applied_query_list","pending_job_list"):
-                self.active_selection_id=event.option.id
-                self.refresh_selection_actions()
+                self.choose_job_item(event.option_list,event.option)
 
         def manage_selected_item(self,action):
             if self.busy or self.catalog_running or self.active_run is not None:
@@ -4853,8 +4865,6 @@ def launch_terminal_ui(args, return_app: bool = False):
         def update_pending_job_summary(self):
             from textual.widgets.option_list import Option
             listing=self.query_one("#pending_job_list",OptionList)
-            previous=listing.highlighted_option
-            focused=previous.id if previous else None
             items=[j for j in self.applied_jobs if j["status"]=="PENDING"]
             ids=[j["job_id"] for j in items]
             with listing.prevent(OptionList.OptionHighlighted):
@@ -4862,7 +4872,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 for j in items:
                     listing.add_option(Option(self.job_label(j),id=j["job_id"]))
                 if ids:
-                    listing.highlighted=ids.index(self.active_selection_id) if self.active_selection_id in ids else ids.index(focused) if focused in ids else 0
+                    listing.highlighted=ids.index(self.active_selection_id) if self.active_selection_id in ids else None
             self.refresh_selection_actions()
             self.query_one("#pending_job_title",Static).update(f"PENDING JOBS — {len(items)} JOB")
 
@@ -5067,8 +5077,6 @@ def launch_terminal_ui(args, return_app: bool = False):
                 return
             from textual.widgets.option_list import Option
             listing = self.query_one("#applied_query_list", OptionList)
-            previous = listing.highlighted_option
-            focused = previous.id if previous else None
             with listing.prevent(OptionList.OptionHighlighted):
                 listing.clear_options()
                 for item in self.applied_queries:
@@ -5083,7 +5091,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     listing.add_option(Option(self.job_label(j),id=j["job_id"]))
                 if self.applied_queries or ready:
                     ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
-                    listing.highlighted = ids.index(self.active_selection_id) if self.active_selection_id in ids else ids.index(focused) if focused in ids else 0
+                    listing.highlighted = ids.index(self.active_selection_id) if self.active_selection_id in ids else None
             self.query_one("#applied_title", Static).update(
                 f"APPLIED — {len(self.applied_queries)} QUERY / {len(ready)} JOB")
             self.refresh_selection_actions()
@@ -5685,9 +5693,8 @@ def launch_terminal_ui(args, return_app: bool = False):
                         and self._batch_pid_alive(manifest.get("pid"))):
                     self.active_run = path
                     self.last_run_path = path
-                    self.query_one("#start", Button).disabled = True
-                    self.query_one("#stop", Button).disabled = False
                     self.set_busy(True)
+                    self.query_one("#collection_metrics",Static).update("CUSTOM QUERY BATCH | Per-worker details in worker terminals")
                     self.info(f"Reconnected to active batch: {path.name}", "success")
                     self.poll_selected_run()
                     return
@@ -5708,6 +5715,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 )
             self.active_run = path
             self.last_run_path = path
+            self.stop_event.clear()
             for name in ("token","cookie","output"):
                 self.query_one("#"+name,Input).disabled=True
             for name in ("save","reload","clear_token","clear_cookie"):
@@ -5847,9 +5855,6 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.active_run = None
                 self.batch_process = None
                 self.set_busy(False)
-                self.query_one("#start", Button).disabled = False
-                self.query_one("#stop", Button).disabled = True
-                self.query_one("#force_stop", Button).disabled = True
                 self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
 
     # ========================================================

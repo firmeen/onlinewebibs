@@ -2550,7 +2550,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                         for kind in ("FY","UY","AY"):
                             cube=f"{code}/{kind}"
                             p,c,f=self.catalogs[cube]
-                            label=kind if cube in self.available and c.get("web_scope_ready") and f else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED"
+                            label=kind if cube in self.available and c.get("web_scope_ready") and f else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED" if cube in self.available else "UNKNOWN"
                             yield Checkbox(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available)
                 yield Static("",id="job_designer_summary")
                 yield Static("",id="job_designer_error")
@@ -2581,17 +2581,21 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.syncing=True
             try:
                 for cube in self.available:
-                    self.cube_widget(cube).value=cube in scope
+                    widget=self.cube_widget(cube)
+                    with widget.prevent(Checkbox.Changed):
+                        widget.value=cube in scope
                 for code in ("AH","FI","MR","MI","MV"):
                     keys=[k for k in self.available if k.startswith(code+"/")]
                     widget=self.query_one("#jc_row_"+code,Checkbox)
                     widget.disabled=not keys
-                    widget.value=bool(keys) and all(k in scope for k in keys)
+                    with widget.prevent(Checkbox.Changed):
+                        widget.value=bool(keys) and all(k in scope for k in keys)
                 for kind in ("FY","UY","AY"):
                     keys=[k for k in self.available if k.endswith("/"+kind)]
                     widget=self.query_one("#jc_col_"+kind,Checkbox)
                     widget.disabled=not keys
-                    widget.value=bool(keys) and all(k in scope for k in keys)
+                    with widget.prevent(Checkbox.Changed):
+                        widget.value=bool(keys) and all(k in scope for k in keys)
             finally:
                 self.syncing=False
             self.update_summary()
@@ -2642,7 +2646,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     old=next((j for j in data["jobs"] if j["job_id"]==self.edit_id),None)
                     if self.edit_id and (not old or old!=self.original):
                         raise ValueError("Job changed; reopen designer")
-                    if old and old["status"]=="READY" and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]):
+                    if old and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]) and old["status"]=="READY":
                         raise ValueError("Prepared job scope cannot change; create a new job")
                     if any(j["job_id"]!=self.edit_id and job_config_identity(j["config"])==job_config_identity(config) for j in data["jobs"]):
                         raise ValueError("Duplicate job configuration")
@@ -5241,6 +5245,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                     try:
                         db.initialize_schema()
                         recover_old_runs(db)
+                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                        if any(latest.get(job["job_id"])!=job for job in pending):
+                            raise RuntimeError("Pending job queue changed; start JOB PLAN again")
                         for job in pending:
                             if self.stop_event.is_set():
                                 stopped=True
@@ -5703,6 +5710,8 @@ def launch_terminal_ui(args, return_app: bool = False):
                 summary=data["summary"]
                 self.prepare_unresolved = summary.get("unresolved_fields", 0)
                 self.info(f"WEB FIELDS UNRESOLVED: {self.prepare_unresolved:,}", "warning" if self.prepare_unresolved else "info")
+                if "recovered_requests" in summary:
+                    self.info(f"RECOVERY | {summary['recovered_requests']} requests requeued | {summary.get('requests',{}).get('FAILED',{}).get('requests',0)} terminal failures remain")
                 self.info(f"PREPARE SUMMARY | Members {summary.get('discovered_members',0):,} | Jobs {summary.get('jobs',0):,} | Requests {sum(v.get('requests',0) for v in summary.get('requests',{}).values()):,} | Cells {summary.get('coverage',{}).get('planned',0):,}")
 
         def prepare_finished(self, result, error, failed=False) -> None:

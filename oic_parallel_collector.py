@@ -4100,7 +4100,7 @@ def selected_worker(args) -> int:
                                          last_http=None, requests_total=state["requests_total"] + 1)
                             save_state()
                             try:
-                                from oic_all_dim import is_session_error,CollectionError
+                                from oic_all_dim import needs_auth_recovery,CollectionError
                                 while not stop_requested():
                                     auth=read_json(auth_path,{}) or {}
                                     generation=auth.get("generation",0)
@@ -4119,7 +4119,7 @@ def selected_worker(args) -> int:
                                         http=client.execute(req_path.read_bytes(),resp_path)
                                         break
                                     except Exception as auth_exc:
-                                        if not is_session_error(auth_exc) or not attempt_id:
+                                        if not needs_auth_recovery(auth_exc,client.token) or not attempt_id:
                                             raise
                                         state.update(status="WAITING_AUTH",auth_required=generation,auth_inflight=False)
                                         save_state()
@@ -4410,7 +4410,7 @@ def prepare_worker_tabs(config: dict, run_dir: Path, config_path: Path,
 def wait_for_query_workers(config: dict, run_dir: Path, attempt_id: str, *,
                            control_dir: Path, on_tick=None, on_stopping=None) -> None:
     """Supervise actual Python process handles, never the wt.exe launcher."""
-    from oic_all_dim import recover_session,ensure_shared_auth,is_session_error,credential_values,CollectionError,auth_event
+    from oic_all_dim import recover_session,ensure_shared_auth,needs_auth_recovery,credential_values,CollectionError,auth_event,auth_status,AUTH_RECOVERY_STATES
     auth_path=run_dir/"auth.json"
     next_auth_check=0
     pending = set(range(1, int(config["workers"]) + 1))
@@ -4490,8 +4490,12 @@ def wait_for_query_workers(config: dict, run_dir: Path, attempt_id: str, *,
                     auth["state"]="RELOGIN_RUNNING"
                     write_json(auth_path,auth)
                     def waiting():
-                        auth["state"]="WAITING_AUTH"
-                        write_json(auth_path,auth)
+                        state=auth_status().get("state")
+                        if state not in AUTH_RECOVERY_STATES:
+                            state="RELOGIN_RUNNING"
+                        if auth["state"]!=state:
+                            auth["state"]=state
+                            write_json(auth_path,auth)
                         if on_tick:
                             on_tick()
                     try:
@@ -4507,7 +4511,7 @@ def wait_for_query_workers(config: dict, run_dir: Path, attempt_id: str, *,
                         try:
                             ensure_shared_auth(config["code"],stop_check,allow_login=False)
                         except CollectionError as exc:
-                            if is_session_error(exc):
+                            if needs_auth_recovery(exc):
                                 write_json(auth_path,{"state":"RELOGIN_REQUIRED","generation":generation})
                             elif exc.kind=="USER_STOP":
                                 stop.touch()
@@ -4625,10 +4629,13 @@ def render_batch_monitor(manifest: dict, config: dict, workers: list, totals: di
     if not entry and entries:
         entry = next((e for e in reversed(entries) if e.get("started_at")), {})
     status = manifest.get("status", "STARTING")
-    from oic_all_dim import auth_status
-    if status=="RUNNING" and auth_status().get("state") in ("WAITING_AUTH","RELOGIN_RUNNING","REFRESHING"):
-        status=auth_status()["state"]
+    from oic_all_dim import auth_status, AUTH_RECOVERY_STATES
+    auth=auth_status()
+    if status=="RUNNING" and auth.get("state") in ("REFRESHING",*AUTH_RECOVERY_STATES):
+        status=auth["state"]
     colors = dict(COMPLETED="green", RUNNING="bright_cyan", RETRYING="yellow",
+                  AUTH_RETRY_WAIT="yellow", WAITING_AUTH="yellow", RELOGIN_RUNNING="yellow",
+                  AUTH_VALIDATING="yellow", AUTH_RECOVERED="green",
                   PAUSED="yellow", STALE="yellow", FAILED="red", PARTIAL="yellow",
                   SESSION_EXPIRED="red", STOPPED="yellow", STOPPING="yellow",
                   STARTING="cyan", EXPORTING="cyan", PENDING="dim")
@@ -4666,6 +4673,7 @@ def render_batch_monitor(manifest: dict, config: dict, workers: list, totals: di
         f" | Elapsed {format_duration(elapsed(manifest.get('started_at'), manifest.get('finished_at')))}",
         f"\nQuery: {entry.get('query_id', '—')} | {config.get('code', '—')}/{config.get('cube_type', '—')}"
         f" | HTTP: {engine} | Parallel {count}")
+    overview.append(f"\nAUTH {auth.get('state','IDLE')} | Attempts {auth.get('relogin_attempts',0)} | Retry {max(0,int((auth.get('next_retry_at') or time.time())-time.time()))}s | Last {auth.get('last_failure_reason') or '-'}")
     def captions(axis):
         values = config.get(axis, [])
         # Config contains stable MDX; don't guess human-readable captions.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
@@ -306,10 +307,9 @@ def update_env(cookie: str, token: str) -> None:
                 temp_file.fileno()
             )
 
-        os.replace(
-            temp_path,
-            ENV_PATH,
-        )
+        if ENV_PATH.read_bytes() != original_bytes:
+            raise AuthFailure("ENV_CHANGED")
+        os.replace(temp_path, ENV_PATH)
 
     finally:
 
@@ -326,11 +326,13 @@ def update_env(cookie: str, token: str) -> None:
 # SELENIUM DRIVER
 # ============================================================
 
-def create_driver() -> webdriver.Chrome:
+def create_driver(profile_dir=None) -> webdriver.Chrome:
 
     options = webdriver.ChromeOptions()
 
     options.add_experimental_option("detach", True)
+    if profile_dir is not None:
+        options.add_argument(f"--user-data-dir={Path(profile_dir).resolve()}")
 
     options.add_argument("--start-maximized")
     options.add_argument("--disable-notifications")
@@ -491,13 +493,13 @@ def handle_login_alert(
     )
 
     if not is_session_conflict(message):
-
         alert.dismiss()
-
-        raise RuntimeError(
-            "Unexpected login dialog detected. "
-            "Authentication stopped."
-        )
+        lower = message.casefold()
+        if any(v in lower for v in ("account locked", "account disabled", "บัญชีถูกล็อก", "บัญชีถูกระงับ")):
+            raise AuthFailure("ACCOUNT_LOCKED")
+        if any(v in lower for v in ("invalid password", "incorrect password", "invalid credentials", "รหัสผ่านไม่ถูกต้อง", "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")):
+            raise AuthFailure("INVALID_CREDENTIALS")
+        raise AuthFailure("UNKNOWN_DIALOG")
 
     log(
         "WARN",
@@ -508,9 +510,7 @@ def handle_login_alert(
 
         alert.dismiss()
 
-        raise RuntimeError(
-            "Session conflict confirmation limit reached."
-        )
+        raise AuthFailure("SESSION_CONFLICT_LIMIT")
 
     print()
     print("-" * 76)
@@ -546,9 +546,7 @@ def handle_login_alert(
 
         alert.dismiss()
 
-        raise RuntimeError(
-            "Session confirmation dialog has changed."
-        )
+        raise AuthFailure("UNKNOWN_DIALOG")
 
     alert.accept()
 
@@ -2036,178 +2034,111 @@ def print_summary(
 # MAIN
 # ============================================================
 
+class AuthFailure(RuntimeError):
+    """Safe diagnostic code; never include server response or credentials."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="OIC authentication")
+    parser.add_argument("--supervised", action="store_true")
+    parser.add_argument("--result-file", type=Path)
+    parser.add_argument("--profile-dir", type=Path)
+    args = parser.parse_args()
+    if args.supervised and (not args.result_file or not args.profile_dir):
+        parser.error("--supervised requires --result-file and --profile-dir")
+    return args
+
+
+def write_auth_result(path, success, stage, error_code=None, completed=False):
+    if path is None:
+        return
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps({
+            "success": success, "stage": stage, "error_code": error_code,
+            "completed": completed,
+        }), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main() -> int:
-
+    args = parse_args()
     print_banner()
-
     driver = None
-
     started_at = time.monotonic()
+    success = False
+    stage = "INITIALIZING"
+    error_code = None
+
+    def mark(value):
+        nonlocal stage
+        stage = value
+        if args.supervised:
+            write_auth_result(args.result_file, False, stage)
 
     try:
-
-        # STEP 01: LOAD ENVIRONMENT
-
+        mark("LOAD_CREDENTIALS")
         username, password = load_credentials()
-
-        # STEP 02: LAUNCH CHROME
-
-        driver = create_driver()
-
-        # STEP 03: LOGIN AND SESSION CONFLICT HANDLING
-
-        login(
-            driver,
-            username,
-            password,
-        )
-
-        # STEP 04: CLEAR PREVIOUS NETWORK EVENTS
-
-        driver.get_log(
-            "performance"
-        )
-
-        log(
-            "OK",
-            "Previous network events cleared",
-        )
-
-        # STEP 05:
-        # Click Pivot Report (+)
-        # Wait for category container
-        # Click insurance category MR
-
-        cube_code = open_cube(
-            driver
-        )
-
-        # STEP 06: CAPTURE GENTOKEN
-
-        cookie, token = capture_gentoken(
-            driver
-        )
-
-        # STEP 07: UPDATE ENVIRONMENT
-
-        update_env(
-            cookie,
-            token,
-        )
-
-        # STEP 08: SUMMARY
-
-        print_summary(
-            cube_code,
-            started_at,
-        )
-
+        mark("CREATE_BROWSER")
+        driver = create_driver(args.profile_dir if args.supervised else None)
+        mark("LOGIN")
+        login(driver, username, password)
+        driver.get_log("performance")
+        log("OK", "Previous network events cleared")
+        mark("OPEN_CUBE")
+        cube_code = open_cube(driver)
+        mark("CAPTURE_GENTOKEN")
+        cookie, token = capture_gentoken(driver)
+        mark("UPDATE_ENV")
+        update_env(cookie, token)
+        print_summary(cube_code, started_at)
+        success = True
+        stage = "COMPLETED"
         return 0
 
     except KeyboardInterrupt:
-
-        log(
-            "STOP",
-            "Authentication cancelled",
-        )
-
+        error_code = "USER_STOP"
+        log("STOP", "Authentication cancelled")
         return 130
-
-    except (
-        FileNotFoundError,
-        TimeoutError,
-        ValueError,
-        RuntimeError,
-    ) as error:
-
-        log(
-            "ERROR",
-            str(error),
-        )
-
-        log(
-            "INFO",
-            "Incomplete authentication values were not saved",
-        )
-
-        return 1
-
-    except TimeoutException:
-
-        log(
-            "ERROR",
-            "Selenium element or page timeout",
-        )
-
-        log(
-            "INFO",
-            "Check Pivot Report menu and insurance category selectors",
-        )
-
-        log(
-            "INFO",
-            "Existing .env authentication values preserved",
-        )
-
-        return 1
-
-    except UnexpectedAlertPresentException:
-
-        log(
-            "ERROR",
-            "Unhandled JavaScript dialog detected",
-        )
-
-        return 1
-
-    except WebDriverException:
-
-        log(
-            "ERROR",
-            "Chrome or Selenium operation failed",
-        )
-
-        return 1
-
     except Exception as error:
-
-        log(
-            "ERROR",
-            f"Unexpected error: {type(error).__name__}",
-        )
-
+        if isinstance(error, AuthFailure):
+            error_code = error.code
+        elif stage == "LOAD_CREDENTIALS":
+            error_code = "CONFIG_MISSING"
+        elif isinstance(error, UnexpectedAlertPresentException):
+            error_code = "UNKNOWN_DIALOG"
+        elif isinstance(error, (TimeoutError, TimeoutException)):
+            error_code = stage + "_TIMEOUT"
+        elif isinstance(error, WebDriverException):
+            message = str(error).casefold()
+            error_code = ("DRIVER_INCOMPATIBLE" if
+                          "only supports chrome version" in message else "DRIVER_ERROR")
+        elif stage == "UPDATE_ENV" and isinstance(error, OSError):
+            error_code = "ENV_WRITE_FAILED"
+        elif stage == "CAPTURE_GENTOKEN" and isinstance(error, ValueError):
+            error_code = "INVALID_TOKEN"
+        else:
+            error_code = "UNKNOWN_FAILURE"
+        log("ERROR", f"{stage} | {error_code}")
+        if not args.supervised:
+            log("INFO", "Authentication did not complete")
         return 1
-
     finally:
-
-        if driver is not None and CLOSE_BROWSER:
-
+        # Manual launches and successful supervised sessions retain Chrome.
+        # Failed supervised attempts must not accumulate detached browsers.
+        if driver is not None and (CLOSE_BROWSER or (args.supervised and not success)):
             try:
-
-                alert = get_current_alert(
-                    driver
-                )
-
-                if alert is not None:
-
-                    alert.dismiss()
-
-            except WebDriverException:
-
-                pass
-
-            try:
-
                 driver.quit()
-
-                log(
-                    "OK",
-                    "Chrome closed",
-                )
-
+                log("OK", "Chrome closed")
             except WebDriverException:
-
                 pass
+        if args.supervised:
+            write_auth_result(args.result_file, success, stage, error_code, completed=True)
 
 
 # ============================================================

@@ -451,11 +451,11 @@ def credential_values():
 
 
 @contextmanager
-def authentication_lock(stop=lambda:False):
+def authentication_lock(stop=lambda:False, *, lock_path=None, timeout=AUTH_LOCK_TIMEOUT):
     """Serialize GenToken across local workers/probes without sharing HTTP sessions."""
     OUTPUT.mkdir(parents=True,exist_ok=True)
-    deadline=time.monotonic()+AUTH_LOCK_TIMEOUT
-    with (OUTPUT/"auth.lock").open("a+b") as file:
+    deadline=time.monotonic()+timeout if timeout is not None else None
+    with (lock_path or OUTPUT/"auth.lock").open("a+b") as file:
         if file.seek(0,os.SEEK_END)==0:
             file.write(b"0")
             file.flush()
@@ -474,7 +474,7 @@ def authentication_lock(stop=lambda:False):
                         fcntl.flock(file.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
                     locked=True
                 except OSError:
-                    if time.monotonic()>=deadline:
+                    if deadline is not None and time.monotonic()>=deadline:
                         raise CollectionError("AUTH_ENDPOINT_ERROR","Local authentication lock wait exceeded",5)
                     time.sleep(.2)
             yield
@@ -535,6 +535,7 @@ def publish_credentials(expected,cookie,token):
 
 AUTH_STATUS_PATH=OUTPUT/"auth_status.json"
 AUTH_RETRY_PATH=OUTPUT/"auth_retry.flag"
+AUTH_RECOVERY_STATES=("RELOGIN_RUNNING","AUTH_VALIDATING","AUTH_RETRY_WAIT","WAITING_AUTH","AUTH_RECOVERED")
 
 def auth_status():
     try:
@@ -542,12 +543,15 @@ def auth_status():
     except (OSError,ValueError):
         return {}
 
-def auth_event(state,**fields):
+def auth_event(state,*,recovery=False,**fields):
     # Auth events are published by the lock owner or the operation supervisor.
     # Never put credential values or exception bodies in this file.
     try:
         OUTPUT.mkdir(parents=True,exist_ok=True)
         data=auth_status()
+        if not recovery and data.get("supervisor_pid") and data.get("state") in AUTH_RECOVERY_STATES:
+            # A GenToken validation updates counters but cannot release the recovery barrier.
+            state=data["state"]
         data.update(state=state,updated_at=time.time(),**fields)
         path=AUTH_STATUS_PATH.with_name("auth_"+uuid.uuid4().hex+".tmp")
         try:
@@ -571,42 +575,90 @@ def is_session_error(exc):
         "SESSION_EXPIRED","SESSION EXPIRED","COOKIE SESSION EXPIRED",
         "REDIRECTED TO LOGIN","OIC_COOKIE IS MISSING"))
 
-def run_auto_auth(stop=lambda:False,force=False,expected=None):
-    """Run the existing browser login once. GenToken capture is validated by the script."""
-    expected=credential_values() if expected is None else expected
-    with authentication_lock(stop):
-        current=credential_values()
-        if not force and current!=expected and current[0] and jwt_exp(current[1])>time.time()+60 and auth_status().get("expires")==jwt_exp(current[1]) and auth_status().get("cookie_status")=="VALID":
-            return current
-        script=PROJECT_ROOT/"oic_auth.py"
-        config=read_env()
-        if not script.is_file() or not config.get("USER") or not config.get("PASSWORD"):
-            raise CollectionError("AUTH_COOKIE_EXPIRED","Configure USER/PASSWORD and oic_auth.py")
-        auth_event("RELOGIN_RUNNING",cookie_status="CHECKING",last_error=None)
-        log("AUTH | Starting existing browser authentication",auth=True)
-        proc=subprocess.Popen([sys.executable,str(script)],cwd=str(PROJECT_ROOT),
-                              stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0))
-        deadline=time.monotonic()+300
-        try:
+def needs_auth_recovery(exc, token=None):
+    """Enter recovery for confirmed session expiry or an unusable JWT at GenToken."""
+    if is_session_error(exc):
+        return True
+    if not isinstance(exc,CollectionError):
+        return False
+    if token is None:
+        token=credential_values()[1]
+    return (jwt_exp(token)<=time.time()+TOKEN_REFRESH_MARGIN
+            and (exc.endpoint=="GEN_TOKEN" or exc.kind=="AUTH_ENDPOINT_ERROR")
+            and exc.kind in ("AUTH_ENDPOINT_ERROR","AUTH_TOKEN_EXPIRED",
+                             "RATE_LIMITED","SERVER_UNAVAILABLE","ACCESS_DENIED","TLS_ERROR"))
+
+
+def launch_auth_supervisor(stop=lambda:False,on_wait=None,once=False,force=False,expected=None):
+    """Wait for an isolated recovery process; no auth.lock is held by the parent.
+
+    The child validates the latest shared pair (including any change from expected)
+    before login, rather than passing credentials through process arguments.
+    """
+    OUTPUT.mkdir(parents=True,exist_ok=True)
+    control=OUTPUT/("auth_control_"+uuid.uuid4().hex)
+    control.mkdir()
+    command=[sys.executable,str(PROJECT_ROOT/"oic_auth_supervisor.py"),
+             "--control-dir",str(control),"--parent-pid",str(os.getpid()),
+             "--parent-created",str(psutil.Process().create_time())]
+    if once:
+        command.append("--once")
+    if force:
+        command.append("--force")
+    proc=None
+    try:
+        # A crash is different from an expected login failure. Restart at most twice,
+        # never release the barrier after an unsuccessful or cancelled child.
+        for restart in range(1 if once else 3):
+            if stop():
+                raise CollectionError("USER_STOP")
+            log("AUTH | Starting independent recovery supervisor",auth=True)
+            proc=subprocess.Popen(command,cwd=str(PROJECT_ROOT),
+                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0))
             while proc.poll() is None:
                 if stop():
                     raise CollectionError("USER_STOP")
-                if time.monotonic()>=deadline:
-                    raise CollectionError("AUTH_COOKIE_EXPIRED","Browser authentication timed out")
-                time.sleep(.25)
-            if proc.returncode!=0:
-                raise CollectionError("AUTH_COOKIE_EXPIRED",f"Browser authentication exit {proc.returncode}")
-            cookie,token=credential_values()
-            if not cookie or jwt_exp(token)<=time.time()+60 or (cookie,token)==current:
-                raise CollectionError("AUTH_COOKIE_EXPIRED","Browser authentication produced no fresh credentials")
-            auth_event("IDLE",cookie_status="VALID",last_login=time.time(),last_check=time.time(),
-                       expires=jwt_exp(token),relogin_count=auth_status().get("relogin_count",0)+1,last_error=None)
-            log("AUTH | Browser login succeeded; shared credentials updated",auth=True)
-            return cookie,token
-        except (Exception,KeyboardInterrupt):
-            if proc.poll() is None:
-                # Stop the script and its own browser/driver children, not unrelated Chrome.
+                if on_wait:
+                    on_wait()
+                time.sleep(.5)
+            if stop() or proc.returncode==130:
+                auth_event("STOPPED",recovery=True,supervisor_pid=None,next_retry_at=None,
+                           cookie_status="NOT CHECKED")
+                raise CollectionError("USER_STOP")
+            if proc.returncode==0:
+                cookie,token=credential_values()
+                status=auth_status()
+                if (cookie and jwt_exp(token)>time.time()+TOKEN_REFRESH_MARGIN
+                        and status.get("cookie_status")=="VALID"
+                        and status.get("expires")==jwt_exp(token)):
+                    auth_event("IDLE",recovery=True,supervisor_pid=None,next_retry_at=None)
+                    log("AUTH | Recovery verified; shared credentials ready",auth=True)
+                    return cookie,token
+            if once:
+                auth_event("ERROR",recovery=True,supervisor_pid=None,next_retry_at=None)
+                raise CollectionError("AUTH_COOKIE_EXPIRED","Authentication attempt failed; see auth_recovery.log")
+            auth_event("AUTH_RETRY_WAIT",recovery=True,supervisor_pid=None,
+                       last_error="SUPERVISOR_EXIT",next_retry_at=time.time()+60)
+            log("AUTH | Recovery supervisor exited unexpectedly",auth=True)
+            if restart<2:
+                deadline=time.monotonic()+60
+                while time.monotonic()<deadline:
+                    if stop():
+                        raise CollectionError("USER_STOP")
+                    if on_wait:
+                        on_wait()
+                    time.sleep(.5)
+        auth_event("WAITING_AUTH",recovery=True,supervisor_pid=None,
+                   last_error="SUPERVISOR_EXIT",next_retry_at=None)
+        raise CollectionError("AUTH_ENDPOINT_ERROR","Recovery supervisor restart budget exhausted")
+    finally:
+        if proc is not None and proc.poll() is None:
+            (control/"stop.flag").touch()
+            try:
+                proc.wait(timeout=75)
+            except subprocess.TimeoutExpired:
                 try:
                     children=psutil.Process(proc.pid).children(recursive=True)
                     for child in reversed(children):
@@ -622,41 +674,18 @@ def run_auto_auth(stop=lambda:False,force=False,expected=None):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-            raise
+            auth_event("STOPPED",recovery=True,supervisor_pid=None,next_retry_at=None,
+                       cookie_status="NOT CHECKED")
+        shutil.rmtree(control,ignore_errors=True)
+
+
+def run_auto_auth(stop=lambda:False,force=False,expected=None):
+    return launch_auth_supervisor(stop,once=True,force=force,expected=expected)
+
 
 def recover_session(stop=lambda:False,on_wait=None,expected=None):
-    """Single-operation recovery, also used by supervisors after draining HTTP work."""
-    expected=credential_values() if expected is None else expected
-    AUTH_RETRY_PATH.unlink(missing_ok=True)
-    # An immediately rejected fresh browser session must not cause endless logins.
-    auto_attempt=time.time()-auth_status().get("last_login",0)>=60
-    while not stop():
-        try:
-            if not auto_attempt:
-                raise CollectionError("AUTH_COOKIE_EXPIRED","Recent login rejected; manual retry required")
-            return run_auto_auth(stop,expected=expected)
-        except (CollectionError,OSError) as exc:
-            if stop() or getattr(exc,"kind",None)=="USER_STOP":
-                auth_event("STOPPED",cookie_status="NOT CHECKED")
-                raise CollectionError("USER_STOP") from None
-            auth_event("WAITING_AUTH",cookie_status="REJECTED",last_error=getattr(exc,"kind",type(exc).__name__))
-            log("AUTH | Login failed; waiting for AUTO AUTH or STOP",auth=True)
-        while not stop():
-            if on_wait:
-                on_wait()
-            current=credential_values()
-            if current!=expected and current[0] and jwt_exp(current[1])>time.time()+60:
-                # A manual script may have supplied a new session; validate through GenToken.
-                try:
-                    return ensure_shared_auth("AH",stop,validate=True,allow_login=False)
-                except CollectionError:
-                    expected=current
-            if auth_retry_requested():
-                auto_attempt=True
-                break
-            time.sleep(.5)
-    auth_event("STOPPED",cookie_status="NOT CHECKED")
-    raise CollectionError("USER_STOP")
+    return launch_auth_supervisor(stop,on_wait=on_wait,expected=expected)
+
 
 def ensure_shared_auth(code="AH",stop=lambda:False,validate=False,allow_login=True,rejected_token=None):
     """Use the existing curl GenToken client for every workflow."""
@@ -673,7 +702,7 @@ def ensure_shared_auth(code="AH",stop=lambda:False,validate=False,allow_login=Tr
                 client.ensure_token()
             return client.cookie,client.token
         except CollectionError as exc:
-            if not allow_login or not is_session_error(exc):
+            if not allow_login or not needs_auth_recovery(exc,client.token):
                 if not is_session_error(exc):
                     auth_event("ERROR",cookie_status="NOT CHECKED",last_error=exc.kind)
                 raise
@@ -890,6 +919,9 @@ class OICClient:
             if (periodic and rejected_token is None and jwt_exp(self.token)>now+TOKEN_REFRESH_MARGIN
                     and time.monotonic()-self.last_auth_check<SESSION_RECHECK_SECONDS):
                 return
+            not_before=float(auth_status().get("retry_not_before") or 0)
+            if not_before>time.time():
+                raise CollectionError("RATE_LIMITED","GenToken cooldown active",not_before-time.time(),endpoint="GEN_TOKEN",http_status=429)
             self.observe("AUTH REFRESH",stage_timeout=45)
             auth_event("REFRESHING",cookie_status="CHECKING")
             if not self.cookie:
@@ -908,7 +940,10 @@ class OICClient:
                     raise CollectionError("TLS_ERROR","GEN_TOKEN TLS verification failure",endpoint="GEN_TOKEN") from None
                 raise CollectionError("AUTH_ENDPOINT_ERROR",f"GEN_TOKEN | {error.kind}",5,endpoint="GEN_TOKEN") from None
             if response.status_code!=200:
-                raise classify_http(response.status_code,response.headers,"GEN_TOKEN",response.content[:65536])
+                exc=classify_http(response.status_code,response.headers,"GEN_TOKEN",response.content[:65536])
+                if exc.kind=="RATE_LIMITED":
+                    auth_event("ERROR",last_error=exc.kind,retry_not_before=time.time()+max(60,exc.delay))
+                raise exc
             try:
                 token=response.json().get("d","")
             except (ValueError,AttributeError):
@@ -1550,51 +1585,164 @@ def process_request(db,client,r,rid=None,owner=None):
     return metrics
 
 
-def handle_request_failure(db,client,r,exc,rid,probe=False,late_reset=False):
-    kind=exc.kind if isinstance(exc,CollectionError) else "UNKNOWN_ERROR"
-    message=str(exc) if isinstance(exc,CollectionError) else type(exc).__name__
-    if kind in ("AUTH_ENDPOINT_ERROR","ACCESS_DENIED","AUTH_TOKEN_EXPIRED") and auth_status().get("state")=="REFRESHING":
-        auth_event("ERROR",cookie_status="NOT CHECKED",last_error=kind)
+def handle_request_failure(db, client, r, exc, rid, probe=False, late_reset=False):
+    kind = exc.kind if isinstance(exc, CollectionError) else "UNKNOWN_ERROR"
+    message = str(exc) if isinstance(exc, CollectionError) else type(exc).__name__
+
+    if (
+        kind in ("AUTH_ENDPOINT_ERROR", "ACCESS_DENIED", "AUTH_TOKEN_EXPIRED")
+        and auth_status().get("state") == "REFRESHING"
+    ):
+        auth_event("ERROR", cookie_status="NOT CHECKED", last_error=kind)
+
     log(f"{r['cube']} | {r['id'][:12]} | {message}")
+
     if probe:
-        db.fail(r,message,"PROBE" if kind=="USER_STOP" else "PROBE_FAILED")
+        db.fail(r, message, "PROBE" if kind == "USER_STOP" else "PROBE_FAILED")
         return
-    if kind=="USER_STOP":
-        db.fail(r,message,"RETRY")
-    elif kind=="AUTH_COOKIE_EXPIRED" and rid:
-        db.request_relogin(rid,getattr(client,"auth_generation",0))
-        db.auth_retry(r,message)
-    elif kind=="AUTH_TOKEN_EXPIRED" and exc.http_status==200 and r["attempts"]<MAX_ATTEMPTS:
-        # A successful HTTP status can contain an explicit expired-token SOAP fault.
-        client.token=""
-        db.fail(r,message,"RETRY",1)
-    elif kind in ("ACCESS_DENIED","AUTH_TOKEN_EXPIRED"):
-        # Rejection after GenToken retry does not prove that a browser login is needed.
-        db.fail(r,message,"FAILED")
-    elif kind in ("RATE_LIMITED","SERVER_UNAVAILABLE","HTTP_500_UNKNOWN","AUTH_ENDPOINT_ERROR"):
-        minimum=min(120,5*(2**r["attempts"])) if kind in ("RATE_LIMITED","SERVER_UNAVAILABLE") else 5
-        delay=max(minimum,exc.delay,2**r["attempts"])
-        db.pressure(rid,delay)
-        db.fail(r,message,"RETRY" if r["attempts"]<MAX_ATTEMPTS else "FAILED",delay)
-    elif kind in ("RESPONSE_TOO_LARGE","SOAP_FAULT","QUERY_FAULT","QUERY_SCOPE_ERROR","RESPONSE_TIMEOUT","INVALID_QUERY") or late_reset:
-        scope=json.loads(r["scope_json"])
-        children=build_recovery_requests({**r,"scope":scope},db.profile(r["prep"],r["cube"]))
-        if not children or not db.activate_recovery_requests(r,message,children):
-            db.fail(r,message,"FAILED")
+
+    if kind == "USER_STOP":
+        db.fail(r, message, "RETRY")
+
+    elif rid and needs_auth_recovery(exc, client.token):
+        db.request_relogin(rid, getattr(client, "auth_generation", 0))
+        db.auth_retry(r, message)
+
+    elif (
+        kind == "AUTH_TOKEN_EXPIRED"
+        and exc.http_status == 200
+        and r["attempts"] < MAX_ATTEMPTS
+    ):
+        client.token = ""
+        db.fail(r, message, "RETRY", 1)
+
+    elif kind in ("ACCESS_DENIED", "AUTH_TOKEN_EXPIRED"):
+        db.fail(r, message, "FAILED")
+
+    elif kind in (
+        "RATE_LIMITED",
+        "SERVER_UNAVAILABLE",
+        "HTTP_500_UNKNOWN",
+        "AUTH_ENDPOINT_ERROR",
+    ):
+        minimum = (
+            min(120, 5 * (2 ** r["attempts"]))
+            if kind in ("RATE_LIMITED", "SERVER_UNAVAILABLE")
+            else 5
+        )
+
+        delay = max(minimum, exc.delay, 2 ** r["attempts"])
+
+        db.pressure(rid, delay)
+
+        db.fail(
+            r,
+            message,
+            "RETRY" if r["attempts"] < MAX_ATTEMPTS else "FAILED",
+            delay,
+        )
+
+    elif kind in (
+        "RESPONSE_TOO_LARGE",
+        "SOAP_FAULT",
+        "QUERY_FAULT",
+        "QUERY_SCOPE_ERROR",
+        "RESPONSE_TIMEOUT",
+        "INVALID_QUERY",
+    ) or late_reset:
+
+        scope = json.loads(r["scope_json"])
+
+        children = build_recovery_requests(
+            {**r, "scope": scope},
+            db.profile(r["prep"], r["cube"]),
+        )
+
+        if children:
+            if db.activate_recovery_requests(r, message, children):
+                size = len(scope["members"])
+
+                log(
+                    f"{r['cube']} | {r['id'][:12]} | "
+                    f"SPLIT X={size} -> "
+                    f"{size // 2} + {size - size // 2} | "
+                    f"Y/M unchanged"
+                )
+            else:
+                db.fail(r, message, "FAILED")
+
+        elif kind == "RESPONSE_TIMEOUT" and r["timeout"] < 120:
+            # Minimum request scope: retry once with a 2-minute timeout.
+            # Preserve request ID, MDX, payload, scope and checkpoint.
+            previous_timeout = r["timeout"]
+            extended_timeout = 120
+            retry_delay = 2
+
+            with db.transaction():
+                db._fence(r)
+
+                db.conn.execute(
+                    """
+                    UPDATE oic_requests
+                    SET timeout = ?,
+                        status = 'RETRY',
+                        error = ?,
+                        available_at = ?,
+                        owner = NULL,
+                        lease = NULL,
+                        expires = NULL
+                    WHERE id = ?
+                    """,
+                    (
+                        extended_timeout,
+                        message[:500],
+                        time.time() + retry_delay,
+                        r["id"],
+                    ),
+                )
+
+            log(
+                f"{r['cube']} | {r['id'][:12]} | "
+                f"EXTENDED TIMEOUT "
+                f"{previous_timeout}s -> {extended_timeout}s | "
+                f"X={len(scope['members'])} "
+                f"Y={len(scope['years'])} "
+                f"M={len(scope['measures'])} | "
+                f"RETRY in {retry_delay}s"
+            )
+
         else:
-            log(f"{r['cube']} | {r['id'][:12]} | SPLIT X={len(scope['members'])} -> {len(scope['members'])//2} + {len(scope['members'])-len(scope['members'])//2} | Y/M unchanged")
-    elif kind in ("NETWORK_ERROR","DNS_ERROR","CONNECTION_RESET","INVALID_XML","DATABASE_BUSY"):
-        if kind in ("NETWORK_ERROR","DNS_ERROR","CONNECTION_RESET"):
+            db.fail(r, message, "FAILED")
+
+    elif kind in (
+        "NETWORK_ERROR",
+        "DNS_ERROR",
+        "CONNECTION_RESET",
+        "INVALID_XML",
+        "DATABASE_BUSY",
+    ):
+        if kind in ("NETWORK_ERROR", "DNS_ERROR", "CONNECTION_RESET"):
             client.reconnect()
-        db.fail(r,message,"RETRY" if r["attempts"]<MAX_ATTEMPTS else "FAILED",2**r["attempts"])
-    elif kind=="SOURCE_VERSION_CHANGED":
-        db.fail(r,message,"NEEDS_REPREPARE")
+
+        db.fail(
+            r,
+            message,
+            "RETRY" if r["attempts"] < MAX_ATTEMPTS else "FAILED",
+            2 ** r["attempts"],
+        )
+
+    elif kind == "SOURCE_VERSION_CHANGED":
+        db.fail(r, message, "NEEDS_REPREPARE")
         db.stop(rid)
+
     else:
-        db.fail(r,message,"FAILED")
-        if kind in ("STORAGE_ERROR","DISK_FULL","DATABASE_WRITE_ERROR"):
+        db.fail(r, message, "FAILED")
+
+        if kind in ("STORAGE_ERROR", "DISK_FULL", "DATABASE_WRITE_ERROR"):
             db.stop(rid)
 
+    # Previously FAILED requests require separate requeueing.
+    # This handler only processes the currently claimed request.
 
 def execute_resilient(db,client,r,rid=None,owner=None,probe=False):
     started=time.monotonic()
@@ -1935,7 +2083,7 @@ class CollectionMonitor:
         status="STOPPING" if run["state"]=="RUNNING" and run["stop"] else "STARTING" if run["state"]=="RUNNING" and not run["barrier"] else run["state"]
         export=t["excel_export"]
         auth=self.snapshot.get("auth",{})
-        if status=="RUNNING" and auth.get("state") in ("REFRESHING","RELOGIN_RUNNING","WAITING_AUTH"):
+        if status=="RUNNING" and auth.get("state") in ("REFRESHING",*AUTH_RECOVERY_STATES):
             status=auth["state"]
         if export["status"]=="EXPORTING":
             status="EXPORTING"
@@ -1945,6 +2093,7 @@ class CollectionMonitor:
             Text(f"Cells {t['covered']:,}/{t['planned']:,}  |  {pct:.2f}%"),rich_progress(t["covered"],t["planned"]),
             Text(f"Saved requests {t['committed']}  |  Pending {t['pending']}  |  Running {t['running']}  |  Failed {t['failed']}"),
             Text(f"AUTH {auth.get('state','IDLE')} | JWT remaining {max(0,int(jwt_exp(credential_values()[1])-time.time()))}s | Refreshes {auth.get('refresh_count',0)} | Re-logins {auth.get('relogin_count',0)}"),
+            Text(f"AUTH SUPERVISOR | Attempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)} | Next retry {max(0,int((auth.get('next_retry_at') or time.time())-time.time())) if auth.get('next_retry_at') else '-'}s | Last failure {auth.get('last_failure_stage') or '-'} / {auth.get('last_failure_reason') or '-'} | Cleanup {auth.get('cleanup_status') or '-'}"),
             Text(f"Request attempts {t['attempts']} (plan lifetime)  |  {t['run_cells']/duration:,.0f} cells/s (this run)  |  Saved XML {t['committed_bytes']/1048576:.2f} MiB"),
             Text("Excel: deferred until collection stops" if export["status"]=="DEFERRED" else
                  f"Excel: {export['status']} | Requests {export['requests']}/{export['total_requests']} | Rows {export['rows']:,} | Files {export['files']}"+
@@ -2216,7 +2365,11 @@ def supervise_workers(db,rid,count,stop_event=None,on_progress=None):
             db.set_auth_state(rid,"RELOGIN_RUNNING")
             expected=credential_values()
             def waiting():
-                db.set_auth_state(rid,"WAITING_AUTH")
+                state=auth_status().get("state")
+                if state not in AUTH_RECOVERY_STATES:
+                    state="RELOGIN_RUNNING"
+                if db.auth_state(rid).get("state")!=state:
+                    db.set_auth_state(rid,state)
                 notify_collection_progress(db,rid,on_progress)
             try:
                 recover_session(check_stop,on_wait=waiting,expected=expected)
@@ -2235,7 +2388,7 @@ def supervise_workers(db,rid,count,stop_event=None,on_progress=None):
                     if exc.kind=="USER_STOP":
                         db.stop(rid)
                         return
-                    if is_session_error(exc):
+                    if needs_auth_recovery(exc):
                         db.request_relogin(rid,auth.get("generation",0))
                     else:
                         auth_event("ERROR",last_error=exc.kind)
@@ -2527,7 +2680,7 @@ def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_eve
                     return data
                 except CollectionError as exc:
                     kind=exc.kind
-                    if is_session_error(exc):
+                    if needs_auth_recovery(exc):
                         monitor.auth_status("WAITING_AUTH",kind)
                         cookie,token=recover_session(check_stop)
                         if client is not None:

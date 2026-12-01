@@ -45,7 +45,7 @@ BASE_URL = "https://onlinewebibs.oic.or.th"
 XMLA_URL = BASE_URL + "/xmla-proxy/api/xmla-proxy"
 PAGE_PATH = "/WebForm/Dashboard/Pivot/DynamicPivotCube.aspx"
 TOKEN_URL = BASE_URL + "/WebForm/Dashboard/Pivot/PivotCube.asmx/GenToken"
-DEFAULT_WORKERS = 4
+from oic_all_dim_prepare import DEFAULT_WORKERS, YEARS_PER_REQUEST, MEMBERS_PER_REQUEST, COLLECTION_TIMEOUT, REQUEST_DELAY
 MAX_RESPONSE_BYTES = 100 * 1024 * 1024
 MAX_ATTEMPTS = 3
 STARTUP_TIMEOUT = 60
@@ -2552,7 +2552,7 @@ def load_member_inventory_summary(catalogs):
         conn.close()
 
 
-def prepare_from_collector(catalogs,collector_client,on_progress,stop_event,mode="all"):
+def prepare_from_collector(catalogs,collector_client,on_progress,stop_event,mode="all",settings=None,job_id=None,prep_id=None):
     """Use the existing supervisor and DB lifecycle without starting a new UI."""
     with supervisor_lock():
         db=OICDatabase(DB_PATH)
@@ -2560,12 +2560,12 @@ def prepare_from_collector(catalogs,collector_client,on_progress,stop_event,mode
             db.initialize_schema()
             recover_old_runs(db)
             return run_prepare(db,catalogs=catalogs,collector_client=collector_client,
-                               on_progress=on_progress,stop_event=stop_event,mode=mode)
+                               on_progress=on_progress,stop_event=stop_event,mode=mode,settings=settings,job_id=job_id,prep_id=prep_id)
         finally:
             db.close()
 
 
-def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_event=None,mode="all",settings=None):
+def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_event=None,mode="all",settings=None,job_id=None,prep_id=None):
     monitor=PrepareMonitor(on_progress=on_progress)
     client=None
     status="FAILED"
@@ -2582,7 +2582,7 @@ def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_eve
     try:
         monitor.start()
         if mode=="plan":
-            ready=prepare_all(db,None,None,OUTPUT,log,emit=emit,catalogs=catalogs,mode=mode,settings=settings)
+            ready=prepare_all(db,None,None,OUTPUT,log,emit=emit,catalogs=catalogs,mode=mode,settings=settings,job_id=job_id,prep_id=prep_id)
             status="READY" if ready else "INCOMPLETE"
             return 0 if ready else 1
         ensure_shared_auth("AH",check_stop)
@@ -2745,10 +2745,10 @@ def notify_collection_progress(db,rid,on_progress):
             log(f"Monitor update unavailable: {type(exc).__name__}")
 
 
-def run_extraction(db,workers=None,stop_event=None,on_progress=None):
+def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None,catalogs=None):
     from oic_all_dim_prepare import PLANNER_VERSION,PLAN_POLICY,inventory_fingerprint,load_all_catalogs,matching_preparation
-    catalogs=load_all_catalogs()
-    prep=matching_preparation(db.conn,catalogs)
+    catalogs=load_all_catalogs() if catalogs is None else catalogs
+    prep=select_execution_plan(db,catalogs,prep_id)
     if not prep or prep["status"]!="READY":
         raise RuntimeError("Generate Job Plan before collection")
     summary=json.loads(prep["summary_json"] or "{}")
@@ -2766,7 +2766,8 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None):
         progress=db.progress(prep["id"])
         log(f"No pending work | {progress}")
         return int(bool(failed_exports) or any(k in progress for k in ("FAILED","NEEDS_REPREPARE")))
-    ensure_shared_auth("AH",stop_event.is_set if stop_event is not None else lambda:False)
+    auth_cube=(settings.get("scope") or ["AH/FY"])[0].split("/")[0]
+    ensure_shared_auth(auth_cube,stop_event.is_set if stop_event is not None else lambda:False)
     rid=db.start_run(prep["id"],workers,min(workers,prep["concurrency"]),os.getpid(),psutil.Process().create_time())
     configure_log(OUTPUT/"runs"/rid/"run.log",console_output=on_progress is None)
     code=0
@@ -2803,6 +2804,19 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None):
     return code
 
 
+def select_execution_plan(db,catalogs,prep_id=None):
+    from oic_all_dim_prepare import inventory_fingerprint
+    if prep_id:
+        return db.get_preparation(prep_id)
+    rows=db.conn.execute("""SELECT * FROM oic_preparations WHERE catalog_hash=?
+        AND status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
+        AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)
+        ORDER BY created_at DESC""",(inventory_fingerprint(catalogs),)).fetchall()
+    if len(rows)>1:
+        raise RuntimeError("Multiple saved plans; specify --prep-id or select a J in Main UI")
+    return dict(rows[0]) if rows else None
+
+
 def build_parser():
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
@@ -2812,10 +2826,11 @@ def build_parser():
     group.add_argument("--status",action="store_true")
     group.add_argument("--export-only",action="store_true")
     parser.add_argument("--workers",type=int,default=None)
-    parser.add_argument("--years-per-request",type=int,default=1)
-    parser.add_argument("--members-per-request",type=int,default=20)
-    parser.add_argument("--timeout",type=int,default=60)
-    parser.add_argument("--delay",type=float,default=1.0)
+    parser.add_argument("--prep-id",help="Select an existing preparation")
+    parser.add_argument("--years-per-request",type=int,default=YEARS_PER_REQUEST)
+    parser.add_argument("--members-per-request",type=int,default=MEMBERS_PER_REQUEST)
+    parser.add_argument("--timeout",type=int,default=COLLECTION_TIMEOUT)
+    parser.add_argument("--delay",type=float,default=REQUEST_DELAY)
     group.add_argument("--monitor",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--worker-id",type=int,help=argparse.SUPPRESS)
     parser.add_argument("--run-id",help=argparse.SUPPRESS)
@@ -2839,7 +2854,7 @@ def main():
         db=OICDatabase(DB_PATH)
         try:
             db.initialize_schema()
-            prep=db.latest_preparation()
+            prep=db.get_preparation(args.prep_id) if args.prep_id else db.latest_preparation()
             if not prep:
                 log("No preparation yet")
             else:
@@ -2856,14 +2871,14 @@ def main():
             recover_old_runs(db)
             if args.export_only:
                 from oic_all_dim_prepare import load_all_catalogs,matching_preparation
-                prep=matching_preparation(db.conn,load_all_catalogs())
+                prep=select_execution_plan(db,load_all_catalogs(),args.prep_id)
                 if not prep:
                     raise RuntimeError("No matching preparation")
                 return export_consolidated_excel(db,prep["id"])
             from oic_all_dim_prepare import plan_settings
             settings=plan_settings(args.workers or DEFAULT_WORKERS,args.years_per_request,
                                    args.members_per_request,args.timeout,args.delay)
-            return run_prepare(db,mode="members" if args.refresh_members else "plan" if args.job_plan else "all",settings=settings) if (args.prepare or args.refresh_members or args.job_plan) else run_extraction(db,args.workers)
+            return run_prepare(db,mode="members" if args.refresh_members else "plan" if args.job_plan else "all",settings=settings) if (args.prepare or args.refresh_members or args.job_plan) else run_extraction(db,args.workers,prep_id=args.prep_id)
         finally:
             db.close()
 

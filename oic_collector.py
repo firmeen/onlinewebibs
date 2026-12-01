@@ -2720,313 +2720,73 @@ def launch_terminal_ui(args, return_app: bool = False):
         ]
 
         CSS = """
-        Screen {
-            background: #0d141b;
-            color: #dce5e9;
-        }
-
-        Header {
-            background: #17232e;
-            color: #dce5e9;
-        }
-
-        Footer {
-            background: #17232e;
-            color: #9fb0ba;
-        }
-
-        #workspace {
-            height: 1fr;
-            padding: 0 2 1 2;
-            overflow-y: auto;
-        }
-
-        #brand {
-            height: 3;
-            margin-top: 1;
-            padding: 0 2;
-            background: #17232e;
-            border-left: thick #ac9b79;
-            color: #e9e7df;
-            content-align: left middle;
-            text-style: bold;
-        }
-
-        /* AUTHENTICATION STATUS */
-
-        #auth_row {
-            height: 8;
-            margin-top: 1;
-        }
-
-        .auth_panel {
-            width: 1fr;
-            margin-right: 1;
-            padding: 0 2;
-            background: #16232e;
-            border: solid #304352;
-        }
-
-        .auth_heading {
-            height: 1;
-            color: #c9b996;
-            text-style: bold;
-        }
-
-        .auth_content {
-            height: 1fr;
-            color: #d5e1e6;
-        }
-
-        /* CREDENTIALS */
-
-        #credentials {
-            height: 6;
-            margin-top: 1;
-        }
-
-        .credential_group {
-            width: 1fr;
-            margin-right: 1;
-        }
-
-        .input_label {
-            height: 1;
-            padding-left: 1;
-            color: #96a8b4;
-            text-style: bold;
-        }
-
-        .input_hint {
-            height: 1;
-            padding-left: 1;
-            color: #8599a5;
-        }
-
-        Input {
-            height: 3;
-            background: #16232e;
-            color: #e5ebed;
-            border: tall #304352;
-        }
-
-        Input:focus {
-            border: tall #ac9b79;
-        }
-
-        .credential_editor {
-            height: 3;
-        }
-
-        .credential_editor Input {
-            width: 1fr;
-        }
-
-        .credential_editor Button {
-            min-width: 7;
-            width: 9;
-            height: 3;
-        }
-
-        /* ACTIONS */
-
-        #toolbar {
-            height: 4;
-            margin-top: 1;
-            align: left middle;
-            overflow-x: auto;
-        }
-
-        #toolbar Button {
-            height: 3;
-            margin-right: 1;
-            text-style: bold;
-        }
-
-        Button {
-            background: #2c4c5d;
-            color: #e6ebed;
-        }
-
-        Button:hover {
-            background: #375c6c;
-        }
-
-        Button:focus {
-            background: #416778;
-            color: #ffffff;
-        }
-
-        Button:disabled {
-            opacity: 0.45;
-        }
-
-        #check {
-            background: #365569;
-        }
-
-        #start {
-            background: #23685f;
-        }
-
-        #stop {
-            background: #633d40;
-        }
-
-        /* CONFIGURATION */
-
-        #config_row {
-            height: 5;
-            margin-top: 1;
-        }
-
-        #output_group {
-            width: 1fr;
-            margin-right: 2;
-        }
-
-        #category_group {
-            width: 2fr;
-        }
-
-        #categories {
-            height: 3;
-            align: left middle;
-        }
-
-        #categories Checkbox {
-            width: 1fr;
-            margin-right: 1;
-            color: #dce6e9;
-        }
-
-        /* SUMMARY */
-
-        #summary {
-            height: 3;
-            margin-top: 1;
-            padding: 0 2;
-            background: #17232e;
-            border: solid #293c49;
-            color: #d7e0e4;
-            content-align: left middle;
-        }
-
-        /* DATA CATALOG */
-
-        #catalog_panel {
-            height: 1fr;
-            min-height: 9;
-            margin-top: 1;
-            background: #111c25;
-            border: solid #293c49;
-        }
-
-        #catalog_title {
-            height: 2;
-            padding: 0 1;
-            background: #17232e;
-            color: #c9b996;
-            content-align: left middle;
-            text-style: bold;
-        }
-
-        #table {
-            height: 1fr;
-            background: #111c25;
-        }
-
-        DataTable > .datatable--header {
-            background: #20303d;
-            color: #e4edf1;
-            text-style: bold;
-        }
-
-        DataTable > .datatable--cursor {
-            background: #345265;
-            color: #ffffff;
-        }
-
-        DataTable > .datatable--odd-row {
-            background: #15232e;
-        }
-
-        /* PROGRESS */
-
-        #progress_panel {
-            height: 4;
-            margin-top: 1;
-            padding: 0 1;
-            border: solid #293c49;
-            background: #101a22;
-        }
-
-        #status {
-            height: 1;
-            color: #c7d3da;
-        }
-
-        #progress {
-            height: 2;
-        }
-
-        /* LOG */
-
-        #activity_panel {
-            height: 8;
-            margin-top: 1;
-            border: solid #293c49;
-            background: #101a22;
-        }
-
-        #activity_title {
-            height: 1;
-            padding-left: 1;
-            background: #17232e;
-            color: #c9b996;
-            text-style: bold;
-        }
-
-        #activity {
-            height: 1fr;
-            padding: 0 1;
-            background: #101a22;
-        }
-
-        #categories, #catalog_panel { display: none; }
+        Screen { background: #0d141b; color: #dce5e9; }
+        Header, Footer { background: #17232e; color: #dce5e9; }
+        #workspace { height: 1fr; padding: 0 1; overflow-y: auto; }
+        #brand_row { height: 3; margin-top: 1; background: #17232e; }
+        #brand { width: 1fr; height: 3; padding: 0 1; border-left: thick #ac9b79;
+                 content-align: left middle; text-style: bold; color: #e9e7df; }
+        Button { height: 3; background: #2c4c5d; color: #e6ebed; min-width: 8; }
+        Button:hover { background: #375c6c; }
+        Button:focus { background: #416778; color: #ffffff; }
+        Button:disabled { opacity: 0.45; }
+        #brand_row Button { width: auto; margin-left: 1; }
+        #auth_row { height: auto; min-height: 5; margin-top: 1; }
+        .auth_panel { width: 1fr; height: auto; min-height: 5; padding: 0 1;
+                      background: #16232e; border: solid #304352; }
+        #auth_row .auth_panel { margin-right: 1; }
+        #auth_action { width: 1fr; margin-right: 0; }
+        .auth_heading, .section_title { height: 1; color: #c9b996; text-style: bold; }
+        .auth_content { height: auto; color: #d5e1e6; }
+        #auto_auth { width: 1fr; }
+        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1;
+                          border: solid #304352; background: #16232e; }
+        #auth_details { height: auto; color: #aebdc6; }
+        #credentials { height: 5; }
+        .credential_group { width: 1fr; margin-right: 1; }
+        .input_label { height: 1; color: #96a8b4; text-style: bold; }
+        .input_hint { height: auto; color: #8599a5; }
+        Input { height: 3; background: #16232e; color: #e5ebed; border: tall #304352; }
+        Input:focus { border: tall #ac9b79; }
+        .credential_editor { height: 3; }
+        .credential_editor Input { width: 1fr; }
+        .credential_editor Button { width: 8; min-width: 7; }
+        #config_row { height: 4; }
+        #output_group, #category_group { width: 1fr; }
+        #output_group { margin-right: 1; }
         #cube_select { width: 1fr; }
-        #applied_panel {
-            height: 15;
-            min-height: 9;
-            margin-top: 1;
-            border: solid #304352;
-            background: #16232e;
-            padding: 0 1;
-        }
-        #applied_title { height: 1; color: #c9b996; text-style: bold; }
-        #applied_query_list { height: 1fr; overflow-y: auto; }
-        #applied_actions { height: 3; }
-        #applied_actions Button, #pending_actions Button { min-width: 8; margin-right: 1; width: 1fr; }
-        #job_lists { height: 15; min-height: 9; }
-        #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #304352; padding: 0 1; }
-        #pending_job_title { height: 1; color: #c9b996; text-style: bold; }
-        #pending_job_list { height: 1fr; overflow-y: auto; }
-        #pending_actions { height: 3; }
-        #selected_query_summary { height: 2; padding: 0 1; color: #9fb0ba; }
-        #inventory_row { height: auto; margin-top: 1; }
-        #catalog_status, #member_status { width: 1fr; height: auto; min-height: 3; padding: 0 2;
-                           border: solid #293c49; color: #9fb0ba; }
-        #member_status { margin-left: 1; }
-        #activity_panel { height: 1fr; min-height: 8; }
-        #designer_area { height: 1fr; min-height: 12; }
-        #field_panel { width: 1fr; padding: 0 1; }
-        #axis_panel { width: 1fr; padding: 0 1; }
-        #field_table { height: 1fr; }
-        .designer_title { height: 1; color: #c9b996; text-style: bold; }
-        .axis_bar { height: 3; }
-        .axis_bar Button { margin-right: 1; }
-        #values_list { height: 3; overflow-y: auto; }
-        #preview_text { height: 5; overflow-y: auto; color: #b9c9d2; }
+        #categories, #catalog_panel, #summary { display: none; }
+        .actions { height: 3; }
+        .actions Button { width: 1fr; margin-right: 1; }
+        .actions Button:last-child { margin-right: 0; }
+        .section { height: auto; margin-top: 1; padding: 0 1 1;
+                   border: solid #304352; background: #101a22; }
+        #catalog_status, #member_status { height: auto; color: #aebdc6; }
+        #cube_matrix { height: auto; color: #dce5e9; }
+        #job_header { height: 3; align: left middle; }
+        #job_header .section_title { width: 1fr; }
+        #job_header Button { width: auto; margin-left: 1; }
+        #job_lists { height: 11; min-height: 9; }
+        #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #304352;
+                                        background: #16232e; padding: 0 1; }
+        #applied_panel { margin-right: 1; }
+        #applied_title, #pending_job_title { height: 1; color: #c9b996; text-style: bold; }
+        #applied_query_list, #pending_job_list { height: 1fr; overflow-y: auto; }
+        #selected_query_summary { width: 1fr; height: auto; color: #9fb0ba; }
+        #selection_actions { height: 3; align: left middle; margin-top: 1; }
+        #selection_actions Button { width: 9; margin-left: 1; }
+        #run_queries, #start { background: #23685f; }
+        #stop, #force_stop { background: #633d40; }
+        #force_stop { display: none; }
+        #progress_panel { height: auto; min-height: 8; }
+        #status { height: auto; min-height: 1; color: #c7d3da; }
+        #collection_metrics { height: auto; min-height: 1; color: #91d1e3; }
+        #progress { height: 2; }
+        #monitor_actions { height: 3; align: right middle; }
+        #monitor_actions Button { width: 14; margin-left: 1; }
+        #activity_panel { height: 1fr; min-height: 6; margin-top: 1; border: solid #293c49; background: #101a22; }
+        #activity_title { height: 1; padding-left: 1; background: #17232e; color: #c9b996; text-style: bold; }
+        #activity { height: 1fr; padding: 0 1; background: #101a22; }
         """
 
         # ====================================================
@@ -3055,6 +2815,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.job_revision = None
             self.job_states = {}
             self.active_job_id = None
+            self.active_selection_id = None
             self.selection_revision = None
             self.batch_process = None
             self.query_states = {}
@@ -3101,251 +2862,108 @@ def launch_terminal_ui(args, return_app: bool = False):
         # ====================================================
 
         def compose(self) -> ComposeResult:
-            yield Header(
-                show_clock=True
-            )
-
+            yield Header(show_clock=True)
             with Vertical(id="workspace"):
-
-                yield Static(
-                    "OIC  /  XMLA COLLECTOR"
-                    "                                  "
-                    "INSURANCE INTELLIGENCE WORKSPACE",
-                    id="brand",
-                )
-
-                # AUTH STATUS
-
+                with Horizontal(id="brand_row"):
+                    yield Static("OIC / XMLA COLLECTOR  |  INSURANCE INTELLIGENCE WORKSPACE",id="brand")
+                    yield Button("SETTINGS",id="settings")
+                    yield Button("OUTPUT",id="open")
                 with Horizontal(id="auth_row"):
+                    with Vertical(classes="auth_panel"):
+                        yield Static("01 / BEARER JWT",classes="auth_heading")
+                        yield Static("Loading...",id="jwt_status",classes="auth_content")
+                    with Vertical(classes="auth_panel"):
+                        yield Static("COOKIE SESSION",classes="auth_heading")
+                        yield Static("Loading...",id="cookie_status",classes="auth_content")
+                    with Vertical(id="auth_action",classes="auth_panel"):
+                        yield Static("AUTHENTICATION",classes="auth_heading")
+                        yield Static("IDLE",id="auth_runtime",classes="auth_content")
+                        yield Button("AUTO AUTH",id="auto_auth")
 
-                    with Vertical(
-                        classes="auth_panel"
-                    ):
-                        yield Static(
-                            "BEARER JWT  /  LIVE INSPECTOR",
-                            classes="auth_heading",
-                        )
+                # Original inputs remain mounted for the authentication/config callbacks.
+                with Vertical(id="settings_panel"):
+                    yield Static("SETTINGS / CREDENTIALS & ADVANCED OPERATIONS",classes="section_title")
+                    yield Static("",id="auth_details",markup=False)
+                    with Horizontal(id="credentials"):
+                        for name,label in (("token","OIC_BEARER_TOKEN"),("cookie","OIC_COOKIE")):
+                            with Vertical(classes="credential_group"):
+                                yield Label(label,classes="input_label")
+                                with Horizontal(classes="credential_editor"):
+                                    yield CredentialInput(placeholder="Paste "+label,password=True,id=name)
+                                    yield Button("SHOW",id="show_"+name)
+                                    yield Button("CLEAR",id="clear_"+name)
+                    with Horizontal(id="config_row"):
+                        with Vertical(id="output_group"):
+                            yield Label("CUSTOM QUERY OUTPUT DIRECTORY",classes="input_label")
+                            yield Input(value="output",id="output")
+                        with Vertical(id="category_group"):
+                            yield Label("LEGACY INSURANCE CATEGORY",classes="input_label")
+                            yield Select([(code+" — "+p["name"],code) for code,p in PROFILES.items()],
+                                         value="MV",allow_blank=False,id="cube_select")
+                            with Horizontal(id="categories"):
+                                for code in PROFILES:
+                                    yield Checkbox(code,value=code in args.codes,id=f"code_{code}")
+                    with Horizontal(classes="actions"):
+                        yield Button("RELOAD .ENV",id="reload")
+                        yield Button("SAVE .ENV",id="save")
+                        yield Button("QUERY OUTPUT",id="open_query_output")
+                        yield Button("REFRESH ALL",id="load_all")
+                    yield Static("REFRESH ALL: Catalog → Verify Fields → Members",classes="input_hint")
 
-                        yield Static(
-                            "Loading...",
-                            id="jwt_status",
-                            classes="auth_content",
-                        )
-
-                    with Vertical(
-                        classes="auth_panel"
-                    ):
-                        yield Static(
-                            "COOKIE SESSION  /  LIVE VALIDATION",
-                            classes="auth_heading",
-                        )
-
-                        yield Static(
-                            "Loading...",
-                            id="cookie_status",
-                            classes="auth_content",
-                        )
-
-                # CREDENTIAL EDITOR
-
-                with Horizontal(id="credentials"):
-
-                    with Vertical(
-                        classes="credential_group"
-                    ):
-                        yield Label(
-                            "OIC_BEARER_TOKEN",
-                            classes="input_label",
-                        )
-
-                        with Horizontal(classes="credential_editor"):
-                            yield CredentialInput(placeholder="Paste JWT here...",password=True,id="token")
-                            yield Button("SHOW",id="show_token")
-                            yield Button("CLEAR",id="clear_token")
-
-                        yield Static(
-                            "JWT status updates immediately.",
-                            classes="input_hint",
-                        )
-
-                    with Vertical(
-                        classes="credential_group"
-                    ):
-                        yield Label(
-                            "OIC_COOKIE",
-                            classes="input_label",
-                        )
-
-                        with Horizontal(classes="credential_editor"):
-                            yield CredentialInput(placeholder="Paste complete Cookie header...",password=True,id="cookie")
-                            yield Button("SHOW",id="show_cookie")
-                            yield Button("CLEAR",id="clear_cookie")
-
-                        yield Static(
-                            "Cookie changes trigger GenToken validation.",
-                            classes="input_hint",
-                        )
-
-                # ACTIONS
-
-                with Horizontal(id="toolbar"):
-
-                    yield Button(
-                        "RELOAD .ENV",
-                        id="reload",
-                    )
-
-                    yield Button(
-                        "SAVE .ENV",
-                        id="save",
-                    )
-
-                    yield Button("AUTO AUTH", id="auto_auth")
-                    yield Button("QUERY DESIGNER", id="open_designer")
-                    yield Button("JOB DESIGNER", id="open_job_designer")
-                    yield Button("LOAD ALL", id="load_all")
-                    yield Button("REFRESH CATALOG", id="refresh_all_catalogs")
-                    yield Button("CHECK VERIFIED", id="export_verified_catalog")
-                    yield Button("REFRESH MEMBER", id="prepare_all_dimensions")
-                    yield Button("EXPORT CATALOG", id="export_catalog")
-                    yield Button("JOB PLAN", id="job_plan")
-                    yield Button("RUN QUERIES", id="run_queries")
-                    yield Button(
-                        "START COLLECTION",
-                        id="start",
-                    )
-
-                    yield Button("STOP", id="stop")
-                    yield Button("FORCE STOP", id="force_stop")
-
-                    yield Button(
-                        "OPEN OUTPUT",
-                        id="open",
-                    )
-                    yield Button("RESUME", id="resume_run")
-
-                # OUTPUT + CATEGORIES
-
-                with Horizontal(id="config_row"):
-
-                    with Vertical(
-                        id="output_group"
-                    ):
-                        yield Label(
-                            "OUTPUT DIRECTORY",
-                            classes="input_label",
-                        )
-
-                        yield Input(
-                            value="output",
-                            id="output",
-                        )
-
-                    with Vertical(
-                        id="category_group"
-                    ):
-                        yield Label(
-                            "INSURANCE CATEGORIES",
-                            classes="input_label",
-                        )
-                        yield Select(
-                            [(code + " — " + p["name"], code) for code, p in PROFILES.items()],
-                            value="MV", allow_blank=False, id="cube_select",
-                        )
-
-                        with Horizontal(
-                            id="categories"
-                        ):
-                            for code in PROFILES:
-                                yield Checkbox(
-                                    code,
-                                    value=(
-                                        code in args.codes
-                                    ),
-                                    id=f"code_{code}",
-                                )
-
-                # SUMMARY
-
-                yield Static(
-                    "AVAILABLE  5"
-                    "       SUCCESS  0"
-                    "       FAILED  0"
-                    "       RECORDS  0",
-                    id="summary",
-                )
-
-                # CATALOG
-
+                # Retain legacy callback targets without allocating visible space.
+                yield Static("",id="summary")
                 with Vertical(id="catalog_panel"):
+                    yield Static("INSURANCE DATA CATALOG",id="catalog_title")
+                    yield DataTable(id="table",cursor_type="row",zebra_stripes=True)
 
-                    yield Static(
-                        "INSURANCE DATA CATALOG",
-                        id="catalog_title",
-                    )
+                with Vertical(classes="section",id="data_panel"):
+                    yield Static("02 / CATALOG & MEMBER INVENTORY",classes="section_title")
+                    yield Static("FIELD CATALOG / Local caches",id="catalog_status")
+                    yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
+                    yield Static("",id="cube_matrix")
+                    with Horizontal(classes="actions"):
+                        yield Button("REFRESH CATALOG",id="refresh_all_catalogs")
+                        yield Button("VERIFY FIELDS",id="export_verified_catalog")
+                        yield Button("REFRESH MEMBERS",id="prepare_all_dimensions")
+                        yield Button("EXPORT CATALOG",id="export_catalog")
 
-                    yield DataTable(
-                        id="table",
-                        cursor_type="row",
-                        zebra_stripes=True,
-                    )
+                with Vertical(classes="section",id="job_panel"):
+                    with Horizontal(id="job_header"):
+                        yield Static("03 / JOB MANAGEMENT",classes="section_title")
+                        yield Button("+ QUERY",id="open_designer")
+                        yield Button("+ JOB",id="open_job_designer")
+                    with Horizontal(id="job_lists"):
+                        with Vertical(id="applied_panel"):
+                            yield Static("APPLIED — 0 QUERIES / 0 JOBS",id="applied_title")
+                            yield OptionList(id="applied_query_list",compact=True,markup=False)
+                            with Horizontal(classes="actions"):
+                                yield Button("RUN Q",id="run_queries")
+                                yield Button("RUN J",id="start")
+                                yield Button("RESUME",id="resume_run")
+                        with Vertical(id="pending_panel"):
+                            yield Static("PENDING JOBS — 0",id="pending_job_title")
+                            yield OptionList(id="pending_job_list",compact=True,markup=False)
+                            with Horizontal(classes="actions"):
+                                yield Button("JOB PLAN",id="job_plan")
+                    with Horizontal(id="selection_actions"):
+                        yield Static("SELECTED: NONE",id="selected_query_summary")
+                        yield Button("EDIT",id="edit_selected")
+                        yield Button("REMOVE",id="remove_selected")
+                        yield Button("UP",id="move_selected_up")
+                        yield Button("DOWN",id="move_selected_down")
 
-                # Field editing is delegated to a separate Textual window.
-                with Horizontal(id="job_lists"):
-                    with Vertical(id="applied_panel"):
-                        yield Static("APPLIED — 0 QUERIES / 0 JOBS", id="applied_title")
-                        yield OptionList(id="applied_query_list", compact=True, markup=False)
-                        with Horizontal(id="applied_actions"):
-                            yield Button("EDIT J", id="edit_applied_job")
-                            yield Button("REMOVE", id="remove_applied")
-                            yield Button("UP", id="move_applied_up")
-                            yield Button("DOWN", id="move_applied_down")
-                        yield Static("Ready Q and J plans",id="selected_query_summary")
-                    with Vertical(id="pending_panel"):
-                        yield Static("PENDING JOBS — 0",id="pending_job_title")
-                        yield OptionList(id="pending_job_list",compact=True,markup=False)
-                        with Horizontal(id="pending_actions"):
-                            yield Button("EDIT",id="edit_pending_job")
-                            yield Button("REMOVE",id="remove_pending_job")
-                            yield Button("UP",id="move_pending_job_up")
-                            yield Button("DOWN",id="move_pending_job_down")
-                with Horizontal(id="inventory_row"):
-                    yield Static("FIELD CATALOG / Local caches", id="catalog_status")
-                    yield Static("MEMBER INVENTORY / NOT PREPARED", id="member_status")
-
-                # PROGRESS
-
-                with Vertical(id="progress_panel"):
-
-                    yield Static(
-                        "READY / Waiting for user action",
-                        id="status",
-                    )
-
-                    yield ProgressBar(
-                        total=5,
-                        show_eta=False,
-                        show_percentage=True,
-                        id="progress",
-                    )
-
-                # ACTIVITY LOG
+                with Vertical(id="progress_panel",classes="section"):
+                    yield Static("04 / OPERATION & COLLECTION MONITOR",classes="section_title")
+                    yield Static("READY / Waiting for user action",id="status",markup=False)
+                    yield Static("WORKERS — | SPEED — | ETA —",id="collection_metrics",markup=False)
+                    yield ProgressBar(total=100,show_eta=False,show_percentage=True,id="progress")
+                    with Horizontal(id="monitor_actions"):
+                        yield Button("STOP",id="stop")
+                        yield Button("FORCE STOP",id="force_stop")
 
                 with Vertical(id="activity_panel"):
-
-                    yield Static(
-                        "ACTIVITY LOG",
-                        id="activity_title",
-                    )
-
-                    yield RichLog(
-                        id="activity",
-                        markup=True,
-                        highlight=False,
-                        wrap=True,
-                        auto_scroll=True,
-                    )
-
+                    yield Static("05 / ACTIVITY LOG",id="activity_title")
+                    yield RichLog(id="activity",markup=True,highlight=False,wrap=True,auto_scroll=True)
             yield Footer()
 
         # ====================================================
@@ -3410,6 +3028,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.adopt_legacy_plan()
             self.poll_applied_selection()
             self.reconnect_active_batch()
+            self.refresh_selection_actions()
 
             self.info(
                 "Terminal UI initialized.",
@@ -4222,7 +3841,13 @@ def launch_terminal_ui(args, return_app: bool = False):
         ) -> None:
             button_id = event.button.id
 
-            if button_id == "reload":
+            if button_id == "settings":
+                self.toggle_settings()
+
+            elif button_id == "open_query_output":
+                self.action_open_output(query=True)
+
+            elif button_id == "reload":
                 self.action_reload_config()
 
             elif button_id == "save":
@@ -4260,12 +3885,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.action_stop_collection()
             elif button_id == "force_stop":
                 self.force_stop_collection()
-            elif button_id == "remove_applied":
-                self.manage_applied("remove")
-            elif button_id == "move_applied_up":
-                self.manage_applied("up")
-            elif button_id == "move_applied_down":
-                self.manage_applied("down")
+            elif button_id in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
+                self.manage_selected_item({"edit_selected":"edit","remove_selected":"remove",
+                    "move_selected_up":"up","move_selected_down":"down"}[button_id])
 
             elif button_id == "open":
                 self.action_open_output()
@@ -4276,13 +3898,6 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.open_job_designer()
             elif button_id == "export_catalog":
                 self.action_export_catalog()
-            elif button_id == "edit_applied_job":
-                self.manage_applied("edit")
-            elif button_id in ("edit_pending_job","remove_pending_job","move_pending_job_up","move_pending_job_down"):
-                selected=self.query_one("#pending_job_list",OptionList).highlighted_option
-                if selected:
-                    action={"edit_pending_job":"edit","remove_pending_job":"remove","move_pending_job_up":"up","move_pending_job_down":"down"}[button_id]
-                    self.manage_job(selected.id,action)
             elif button_id == "open_designer":
                 self.open_query_designer()
             elif button_id == "prepare_all_dimensions":
@@ -4460,8 +4075,8 @@ def launch_terminal_ui(args, return_app: bool = False):
         # OPEN OUTPUT DIRECTORY
         # ====================================================
 
-        def action_open_output(self) -> None:
-            output_dir = BASE_DIR / "output" / "oic_all_dim" / "excel"
+        def action_open_output(self,query=False) -> None:
+            output_dir = resolve_output_path(self.output_value()).resolve() if query else BASE_DIR / "output"
 
             try:
                 output_dir.mkdir(
@@ -4505,6 +4120,11 @@ def launch_terminal_ui(args, return_app: bool = False):
             busy: bool,
         ) -> None:
             self.busy = busy
+            if busy:
+                self.mask_credentials()
+            self.query_one("#force_stop",Button).display=self.active_run is not None
+            self.query_one("#force_stop",Button).disabled=self.active_run is None
+            self.query_one("#cube_select",Select).disabled=busy
 
             for button_id in (
                 "reload",
@@ -4517,14 +4137,12 @@ def launch_terminal_ui(args, return_app: bool = False):
                 "show_token",
                 "show_cookie",
                 "start",
-                "open",
                 "prepare_all_dimensions",
                 "refresh_all_catalogs",
                 "export_verified_catalog",
                 "open_designer",
-                "open_job_designer", "export_catalog", "edit_applied_job", "remove_applied",
-                "move_applied_up", "move_applied_down", "edit_pending_job", "remove_pending_job",
-                "move_pending_job_up", "move_pending_job_down",
+                "open_job_designer", "export_catalog", "edit_selected", "remove_selected",
+                "move_selected_up", "move_selected_down",
                 "auto_auth",
                 "resume_run",
             ):
@@ -4552,7 +4170,8 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one(
                 "#stop",
                 Button,
-            ).disabled = not busy
+            ).disabled = not busy and self.active_run is None
+            self.refresh_selection_actions()
 
         # ====================================================
         # DATA TABLE
@@ -5162,18 +4781,77 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.info(f"Job list: {message}","warning")
                 self._job_last_error=message
 
+        def mask_credentials(self):
+            for name in ("token","cookie"):
+                self.query_one("#"+name,Input).password=True
+                self.query_one("#show_"+name,Button).label="SHOW"
+
+        def toggle_settings(self):
+            panel=self.query_one("#settings_panel",Vertical)
+            panel.display=not panel.display
+            self.query_one("#settings",Button).label="CLOSE SETTINGS" if panel.display else "SETTINGS"
+            if not panel.display:
+                self.mask_credentials()
+            else:
+                self.refresh_auth_cards()
+
+        def selected_entry(self):
+            jid=self.active_selection_id
+            if not jid:
+                return None
+            for job in self.applied_jobs:
+                if job["job_id"]==jid:
+                    return jid,job["status"]=="READY"
+            if any(q["query_id"]==jid for q in self.applied_queries):
+                return jid,True
+            return None
+
+        def refresh_selection_actions(self):
+            entry=self.selected_entry()
+            self.query_one("#selected_query_summary",Static).update(
+                f"SELECTED: {entry[0]} / {'APPLIED' if entry[1] else 'PENDING'}" if entry else "SELECTED: NONE")
+            locked=self.busy or self.catalog_running or self.active_run is not None
+            for name in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
+                self.query_one("#"+name,Button).disabled=locked or not entry or (name=="edit_selected" and not entry[0].startswith("J"))
+            self.query_one("#resume_run",Button).disabled=locked or not entry or not entry[1]
+
+        def on_option_list_option_highlighted(self,event:OptionList.OptionHighlighted):
+            if event.option_list.id in ("applied_query_list","pending_job_list") and event.option_list.has_focus:
+                self.active_selection_id=event.option.id
+                self.refresh_selection_actions()
+
+        def on_option_list_option_selected(self,event:OptionList.OptionSelected):
+            if event.option_list.id in ("applied_query_list","pending_job_list"):
+                self.active_selection_id=event.option.id
+                self.refresh_selection_actions()
+
+        def manage_selected_item(self,action):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            entry=self.selected_entry()
+            if not entry:
+                self.info("Select a Q or J first.","warning")
+                return
+            jid,_=entry
+            if jid.startswith("J"):
+                self.manage_job(jid,action)
+            else:
+                self.manage_applied(action,jid)
+
         def update_pending_job_summary(self):
             from textual.widgets.option_list import Option
             listing=self.query_one("#pending_job_list",OptionList)
             previous=listing.highlighted_option
             focused=previous.id if previous else None
             items=[j for j in self.applied_jobs if j["status"]=="PENDING"]
-            listing.clear_options()
-            for j in items:
-                listing.add_option(Option(self.job_label(j),id=j["job_id"]))
             ids=[j["job_id"] for j in items]
-            if ids:
-                listing.highlighted=ids.index(focused) if focused in ids else 0
+            with listing.prevent(OptionList.OptionHighlighted):
+                listing.clear_options()
+                for j in items:
+                    listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+                if ids:
+                    listing.highlighted=ids.index(self.active_selection_id) if self.active_selection_id in ids else ids.index(focused) if focused in ids else 0
+            self.refresh_selection_actions()
             self.query_one("#pending_job_title",Static).update(f"PENDING JOBS — {len(items)} JOB")
 
         def manage_job(self,jid,action):
@@ -5351,13 +5029,15 @@ def launch_terminal_ui(args, return_app: bool = False):
         def resume_selected_item(self):
             if self.busy or self.active_run is not None:
                 return
-            selected=self.query_one("#applied_query_list",OptionList).highlighted_option
-            if not selected:
+            entry=self.selected_entry()
+            if not entry:
                 self.info("SELECT Q OR J","warning")
-            elif selected.id.startswith("J"):
-                self.action_start_collection(selected.id)
+            elif not entry[1]:
+                self.info("JOB PLAN REQUIRED","warning")
+            elif entry[0].startswith("J"):
+                self.action_start_collection(entry[0])
             else:
-                self.resume_selected_query(selected.id)
+                self.resume_selected_query(entry[0])
 
         def selection_file(self) -> Path:
             return resolve_output_path(self.output_value()) / "applied_queries.json"
@@ -5377,24 +5057,24 @@ def launch_terminal_ui(args, return_app: bool = False):
             listing = self.query_one("#applied_query_list", OptionList)
             previous = listing.highlighted_option
             focused = previous.id if previous else None
-            listing.clear_options()
-            for item in self.applied_queries:
-                cfg = item["query"]
-                label = (f"{item['query_id']}  {cfg['code']}/{cfg.get('cube_type','FY')}"
-                         f"  {cfg['cube']}  X:{len(cfg['x'])} Y:{len(cfg['y'])}"
-                         f" V:{len(cfg['measures'])}  W:{cfg['workers']}  "
-                         f"{self.query_states.get(item['query_id'], 'PLANNED')}")
-                listing.add_option(Option(label, id=item["query_id"]))
-            ready=[j for j in self.applied_jobs if j["status"]=="READY"]
-            for j in ready:
-                listing.add_option(Option(self.job_label(j),id=j["job_id"]))
-            if self.applied_queries or ready:
-                ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
-                listing.highlighted = ids.index(focused) if focused in ids else 0
+            with listing.prevent(OptionList.OptionHighlighted):
+                listing.clear_options()
+                for item in self.applied_queries:
+                    cfg = item["query"]
+                    label = (f"{item['query_id']}  {cfg['code']}/{cfg.get('cube_type','FY')}"
+                             f"  {cfg['cube']}  X:{len(cfg['x'])} Y:{len(cfg['y'])}"
+                             f" V:{len(cfg['measures'])}  W:{cfg['workers']}  "
+                             f"{self.query_states.get(item['query_id'], 'PLANNED')}")
+                    listing.add_option(Option(label, id=item["query_id"]))
+                ready=[j for j in self.applied_jobs if j["status"]=="READY"]
+                for j in ready:
+                    listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+                if self.applied_queries or ready:
+                    ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
+                    listing.highlighted = ids.index(self.active_selection_id) if self.active_selection_id in ids else ids.index(focused) if focused in ids else 0
             self.query_one("#applied_title", Static).update(
                 f"APPLIED — {len(self.applied_queries)} QUERY / {len(ready)} JOB")
-            self.query_one("#selected_query_summary", Static).update(
-                "RUN QUERIES: Q | START COLLECTION: J | RESUME: selected item")
+            self.refresh_selection_actions()
 
         def query_config(self) -> dict:
             if not self.applied_queries:
@@ -5417,19 +5097,20 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.selection_revision = envelope["revision"]
             self.update_query_summary()
 
-        def manage_applied(self, action: str) -> None:
+        def manage_applied(self, action: str, item_id=None) -> None:
             if self.active_run is not None:
                 self.info("Cannot edit applied list during collection.", "warning")
                 return
             listing = self.query_one("#applied_query_list", OptionList)
             selected = listing.highlighted_option
-            if selected is None:
+            item_id=item_id or (selected.id if selected else None)
+            if item_id is None:
                 self.info("Select an Applied Query first.", "warning")
                 return
             if self.busy:
                 return
-            if selected.id.startswith("J"):
-                self.manage_job(selected.id,action)
+            if item_id.startswith("J"):
+                self.manage_job(item_id,action)
                 return
             if action=="edit":
                 self.info("Use QUERY DESIGNER for Q items","warning")
@@ -5440,7 +5121,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     envelope, legacy = read_applied_queries(path)
                     entries = envelope["queries"]
                     index = next((i for i, item in enumerate(entries)
-                                  if item["query_id"] == selected.id), -1)
+                                  if item["query_id"] == item_id), -1)
                     if index < 0:
                         raise ValueError("Applied Query changed; select it again")
                     if action == "remove":
@@ -5458,7 +5139,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.applied_config = (self.applied_queries[-1]["query"]
                                        if self.applied_queries else None)
                 self.update_query_summary()
-                self.info(f"Applied Query {selected.id}: {action}", "success")
+                self.info(f"Applied Query {item_id}: {action}", "success")
             except (OSError, ValueError, TimeoutError) as exc:
                 self.info(f"Cannot edit Applied List: {exc}", "warning")
 
@@ -6005,7 +5686,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.last_run_path = path
                     self.query_one("#start", Button).disabled = True
                     self.query_one("#stop", Button).disabled = False
-                    self.query_one("#force_stop", Button).disabled = False
+                    self.set_busy(True)
                     self.info(f"Reconnected to active batch: {path.name}", "success")
                     self.poll_selected_run()
                     return
@@ -6032,7 +5713,8 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.query_one("#"+name,Button).disabled=True
             self.query_one("#start", Button).disabled = True
             self.query_one("#stop", Button).disabled = False
-            self.query_one("#force_stop", Button).disabled = False
+            self.set_busy(True)
+            self.query_one("#collection_metrics",Static).update("CUSTOM QUERY BATCH | Per-worker details in worker terminals")
             self.query_one("#status", Static).update("STARTING / " + path.name)
 
         def start_selected_query(self) -> None:

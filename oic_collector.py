@@ -3728,6 +3728,8 @@ def launch_terminal_ui(args, return_app: bool = False):
         # ====================================================
 
         def action_auto_auth(self):
+            if getattr(self,"offline_operation",None):
+                return
             from oic_all_dim import AUTH_RETRY_PATH,auth_status
             if self.busy or self.active_run is not None:
                 if not self.stop_event.is_set() and auth_status().get("state") in ("WAITING_AUTH","AUTH_RETRY_WAIT"):
@@ -3786,7 +3788,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 if event and event!=getattr(self,"last_auth_event",None):
                     self.last_auth_event=event
                     self.info("AUTH | "+status.get("state","IDLE"))
-            self.query_one("#auto_auth",Button).disabled=(self.auth_check_running or
+            self.query_one("#auto_auth",Button).disabled=(bool(getattr(self,"offline_operation",None)) or self.auth_check_running or
                 (active and (self.stop_event.is_set() or status.get("state") not in ("WAITING_AUTH","AUTH_RETRY_WAIT"))))
             self.refresh_auth_cards()
 
@@ -4306,7 +4308,10 @@ def launch_terminal_ui(args, return_app: bool = False):
             if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
                 return
             try:
-                jobs=[j for j in read_applied_jobs()["jobs"] if j["status"]=="READY" and (jid is None or j["job_id"]==jid)]
+                entries=read_applied_jobs()["jobs"]
+                jobs=[j for j in entries if j["status"]=="READY" and (jid is None or j["job_id"]==jid)]
+                if jid is None and any(j["status"]=="PENDING" for j in entries):
+                    self.info("Pending jobs are excluded until JOB PLAN is complete.","warning")
                 if not jobs:
                     self.info("No ready jobs; APPLY and JOB PLAN first.","warning")
                     return
@@ -4324,21 +4329,25 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         @work(thread=True,group="all-collection",exclusive=True)
         def all_collection_worker(self,jobs,catalogs):
-            result=1
+            outcomes=[]
             error=None
+            jid=None
             try:
-                from oic_all_dim import supervisor_lock, OICDatabase, DB_PATH, recover_old_runs, run_extraction
+                from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_extraction
+                from oic_all_dim_prepare import normalize_settings
                 with supervisor_lock():
                     db=OICDatabase(DB_PATH)
                     try:
                         db.initialize_schema()
                         recover_old_runs(db)
-                        for job in jobs:
+                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                        if any(latest.get(job["job_id"])!=job for job in jobs):
+                            raise RuntimeError("Job queue changed; start again")
+                        for index,job in enumerate(jobs,1):
                             if self.stop_event.is_set():
                                 break
                             jid=job["job_id"]
                             prep=job["preparation_id"]
-                            from oic_all_dim_prepare import normalize_settings
                             saved=db.get_preparation(prep)
                             if not saved or saved["status"]!="READY":
                                 raise RuntimeError(f"{jid}: JOB PLAN REQUIRED")
@@ -4348,25 +4357,25 @@ def launch_terminal_ui(args, return_app: bool = False):
                                     "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
                             if stored!=job["config"]:
                                 raise RuntimeError(f"{jid}: configuration differs from saved plan; JOB PLAN REQUIRED")
-                            self.call_from_thread(self.job_operation_started,jid,"START COLLECTION")
-                            coverage=db.coverage(prep)
-                            if coverage["planned"]>0 and coverage["covered"]==coverage["planned"] and db.all_work_finished(prep):
-                                saved=db.get_preparation(prep)
-                                export=json.loads(saved["summary_json"]).get("excel_export",{})
-                                if export.get("status")=="SAVED":
-                                    result=0
-                                    continue
+                            self.call_from_thread(self.job_operation_started,jid,f"START COLLECTION {index}/{len(jobs)}")
                             result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
                                 on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
-                            if result or self.stop_event.is_set() or db.active_runs():
+                            active=bool(db.active_runs())
+                            summary=json.loads(db.get_preparation(prep)["summary_json"])
+                            export=summary.get("excel_export",{})
+                            state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() else "PARTIAL" if result else "COMPLETED"
+                            outcomes.append((jid,state,export.get("status","-")))
+                            jid=None
+                            if state!="COMPLETED":
                                 break
                     finally:
                         db.close()
             except Exception as exc:
-                result=1
                 error=str(exc)
+                if jid:
+                    outcomes.append((jid,"ERROR","-"))
             finally:
-                self.call_from_thread(self.all_collection_finished,result,error)
+                self.call_from_thread(self.all_collection_finished,outcomes,len(jobs),error)
 
         def all_collection_progress(self,snapshot):
             if not snapshot:
@@ -4390,30 +4399,21 @@ def launch_terminal_ui(args, return_app: bool = False):
                 + ("Excel deferred" if export.get("status")=="DEFERRED" else
                    f"Excel {export.get('status','-')} / {export.get('rows',0):,} rows / {export.get('files',0)} files"))
 
-        def all_collection_finished(self,result,error):
+        def all_collection_finished(self,outcomes,total,error):
             self.active_job_id=None
             self.set_busy(False)
             self.poll_jobs(force=True)
             self.watch_env_file()
             self.reload_member_summary()
-            status="STOPPED" if self.stop_event.is_set() else "COMPLETED" if result==0 else "INCOMPLETE"
-            snapshot=getattr(self,"all_collection_snapshot",None)
-            if snapshot:
-                t=snapshot["totals"]
-                status=snapshot["run"]["state"] if snapshot["run"]["state"]!="RUNNING" else status
-                detail=f" / Jobs {t['jobs_done']}/{t['jobs']} / Cells {t['covered']:,}/{t['planned']:,} / Failed {t['failed']}"
-                export=t.get("excel_export",{})
-                if export:
-                    detail+=f" / Excel {export.get('status','-')} / {export.get('rows',0):,} rows / {export.get('files',0)} files"
-                    if export.get("error"):
-                        detail+=" / "+export["error"]
-            else:
-                detail=""
-                if result==0:
-                    self.query_one("#progress",ProgressBar).update(total=1,progress=1)
-            self.query_one("#status",Static).update("COLLECTION "+status+detail)
-            self.info("COLLECTION "+status+detail+(" / "+error if error else ""),
-                      "error" if error else "info")
+            completed=sum(state=="COMPLETED" for _,state,_ in outcomes)
+            status="ERROR" if error else "STOPPED" if self.stop_event.is_set() else "COMPLETED" if completed==total else "INCOMPLETE"
+            detail=f"COLLECTION {status} / {completed}/{total} completed / {total-len(outcomes)} not started"
+            for jid,state,export in outcomes:
+                self.info(f"{jid} / {state} / Excel {export}","success" if state=="COMPLETED" else "warning")
+            if completed==total:
+                self.query_one("#progress",ProgressBar).update(total=1,progress=1)
+            self.query_one("#status",Static).update(detail)
+            self.info(detail+(" / "+error if error else ""),"error" if error else "info")
 
         def action_stop_collection(self) -> None:
             if self.active_run is not None:
@@ -5225,69 +5225,83 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.cancel_auth_timer()
             self.stop_event.clear()
             self.prepare_running=True
+            self.offline_operation="JOB PLAN"
             self.set_busy(True)
             self.prepare_pending_jobs_worker(pending,self.catalog_snapshot)
 
         @work(thread=True,group="prepare-jobs",exclusive=True)
         def prepare_pending_jobs_worker(self,pending,catalogs):
-            from oic_all_dim import prepare_from_collector
+            from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_prepare
             errors=[]
             completed=0
+            stopped=False
             try:
-                for job in pending:
-                    if self.stop_event.is_set():
-                        break
-                    jid=job["job_id"]
-                    self.call_from_thread(self.job_operation_started,jid,"PREPARING")
-                    summary={}
-                    def progress(event,**data):
-                        if event=="summary":
-                            summary.update(data["summary"])
-                        self.call_from_thread(self.prepare_progress,event,data)
-                    error=None
-                    prep=None
+                with supervisor_lock():
+                    db=OICDatabase(DB_PATH)
                     try:
-                        result=prepare_from_collector(catalogs,None,progress,self.stop_event,mode="plan",
-                            settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
-                        prep=summary.get("preparation") if result==0 else None
-                        if not prep:
-                            error="Plan incomplete or stopped"
-                    except Exception as exc:
-                        error=str(exc)
-                    with applied_list_write_lock(JOB_LIST_PATH):
-                        data=read_applied_jobs()
-                        item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
-                        if item!=job:
-                            raise RuntimeError(f"{jid} changed during preparation; saved plan retained")
-                        if prep:
-                            item.update(preparation_id=prep,status="READY",error=None)
-                            completed+=1
-                        else:
-                            item["error"]=error
-                            errors.append(f"{jid}: {error}")
-                        save_applied_jobs(JOB_LIST_PATH,data)
-                    self.call_from_thread(self.poll_jobs,True)
-                    if self.stop_event.is_set():
-                        break
+                        db.initialize_schema()
+                        recover_old_runs(db)
+                        for job in pending:
+                            if self.stop_event.is_set():
+                                stopped=True
+                                break
+                            jid=job["job_id"]
+                            self.call_from_thread(self.job_operation_started,jid,"PREPARING")
+                            summary={}
+                            def persist(**changes):
+                                with applied_list_write_lock(JOB_LIST_PATH):
+                                    data=read_applied_jobs()
+                                    item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
+                                    if not item or item["config"]!=job["config"] or item["status"]!="PENDING":
+                                        raise RuntimeError(f"{jid} changed during preparation")
+                                    item.update(changes)
+                                    item["updated_at"]=datetime.now(timezone.utc).isoformat()
+                                    save_applied_jobs(JOB_LIST_PATH,data)
+                            def progress(event,**data):
+                                if event=="preparation_created":
+                                    persist(preparation_id=data["preparation_id"],error=None)
+                                elif event=="summary":
+                                    summary.update(data["summary"])
+                                self.call_from_thread(self.prepare_progress,event,data)
+                            try:
+                                result=run_prepare(db,catalogs=catalogs,on_progress=progress,stop_event=self.stop_event,
+                                    mode="plan",settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
+                                if result==130:
+                                    stopped=True
+                                    break
+                                prep=summary.get("preparation")
+                                saved=db.get_preparation(prep) if prep else None
+                                if result==0 and saved and saved["status"]=="READY":
+                                    persist(preparation_id=prep,status="READY",error=None)
+                                    completed+=1
+                                else:
+                                    raise ValueError("Plan incomplete")
+                            except ValueError as exc:
+                                persist(error=str(exc))
+                                errors.append(f"{jid}: {exc}")
+                            self.call_from_thread(self.poll_jobs,True)
+                    finally:
+                        db.close()
             except Exception as exc:
                 errors.append(str(exc))
             finally:
-                self.call_from_thread(self.pending_jobs_finished,completed,errors)
+                self.call_from_thread(self.pending_jobs_finished,completed,errors,stopped or self.stop_event.is_set(),len(pending))
 
         def job_operation_started(self,jid,state):
             self.active_job_id=jid
-            if state=="START COLLECTION":
+            if state.startswith("START COLLECTION"):
                 self.all_collection_snapshot=None
             self.query_one("#status",Static).update(f"{jid} / {state}")
             self.update_pending_job_summary()
 
-        def pending_jobs_finished(self,completed,errors):
+        def pending_jobs_finished(self,completed,errors,stopped=False,total=0):
             self.active_job_id=None
             self.prepare_running=False
+            self.offline_operation=None
             self.set_busy(False)
             self.poll_jobs(force=True)
             self.reload_member_summary()
-            self.query_one("#status",Static).update(f"JOB PLAN / {completed} READY / {len(errors)} ERRORS")
+            self.query_one("#status",Static).update(f"JOB PLAN / {'STOPPED' if stopped else 'INCOMPLETE' if errors else 'READY'} / {completed}/{total} READY / {len(errors)} ERRORS")
             for error in errors:
                 self.info(error,"warning")
 
@@ -5299,6 +5313,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 return
             self.cancel_auth_timer()
             self.stop_event.clear()
+            self.offline_operation="EXPORT CATALOG"
             self.set_busy(True)
             self.export_catalog_worker(self.catalog_snapshot)
 
@@ -5320,8 +5335,9 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one("#status",Static).update(message)
 
         def export_catalog_finished(self,result,error):
+            self.offline_operation=None
             self.set_busy(False)
-            label=f"EXPORT CATALOG / SAVED | {result['path']} | {result['sheets']}" if result else f"EXPORT CATALOG / {error}"
+            label=f"EXPORT CATALOG / SAVED | {result['path']} | {result['sheets']} | Members without caption: {result.get('unmatched_members',0)}" if result else f"EXPORT CATALOG / {'STOPPED' if self.stop_event.is_set() else error} | Previous file retained"
             self.query_one("#status",Static).update(label)
             self.info(label,"success" if result else "error")
 
@@ -5329,10 +5345,12 @@ def launch_terminal_ui(args, return_app: bool = False):
             if self.busy or self.active_run is not None:
                 return
             selected=self.query_one("#applied_query_list",OptionList).highlighted_option
-            if selected and selected.id.startswith("J"):
+            if not selected:
+                self.info("SELECT Q OR J","warning")
+            elif selected.id.startswith("J"):
                 self.action_start_collection(selected.id)
             else:
-                self.resume_selected_query(selected.id if selected else None)
+                self.resume_selected_query(selected.id)
 
         def selection_file(self) -> Path:
             return resolve_output_path(self.output_value()) / "applied_queries.json"
@@ -5636,7 +5654,11 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.call_from_thread(self.prepare_finished, result, error, failed)
 
         def prepare_progress(self, event, data) -> None:
-            if event == "auth_credentials":
+            if event=="preparation_created":
+                self.info(f"{data['job_id']} / PREPARATION SAVED")
+            elif event=="activity":
+                self.info(data["message"])
+            elif event == "auth_credentials":
                 if (data["token"], data["cookie"]) != (self.last_token_value, self.last_cookie_value):
                     self.collection_auth_updated(data["token"], data["cookie"], False)
             elif event == "auth_status":
@@ -5765,7 +5787,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 lines.append(f"{code}  " + "  |  ".join(values))
             title = "MEMBER INVENTORY | WEB DIMENSIONS ONLY"
             if not snapshot.get("prep"):
-                title += " / NOT PREPARED"
+                title += " / MULTI-PREPARATION" if any(c.get("source_preparation") for c in snapshot["cubes"].values()) else " / NOT PREPARED"
             panel.update(
                 title + "\n"
                 f"SAVED: {total_saved:,} | EXPECTED (COUNTED): {total_expected:,} | COUNTS: {counted:,}/{total_dims:,}\n"

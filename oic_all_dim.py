@@ -1585,51 +1585,164 @@ def process_request(db,client,r,rid=None,owner=None):
     return metrics
 
 
-def handle_request_failure(db,client,r,exc,rid,probe=False,late_reset=False):
-    kind=exc.kind if isinstance(exc,CollectionError) else "UNKNOWN_ERROR"
-    message=str(exc) if isinstance(exc,CollectionError) else type(exc).__name__
-    if kind in ("AUTH_ENDPOINT_ERROR","ACCESS_DENIED","AUTH_TOKEN_EXPIRED") and auth_status().get("state")=="REFRESHING":
-        auth_event("ERROR",cookie_status="NOT CHECKED",last_error=kind)
+def handle_request_failure(db, client, r, exc, rid, probe=False, late_reset=False):
+    kind = exc.kind if isinstance(exc, CollectionError) else "UNKNOWN_ERROR"
+    message = str(exc) if isinstance(exc, CollectionError) else type(exc).__name__
+
+    if (
+        kind in ("AUTH_ENDPOINT_ERROR", "ACCESS_DENIED", "AUTH_TOKEN_EXPIRED")
+        and auth_status().get("state") == "REFRESHING"
+    ):
+        auth_event("ERROR", cookie_status="NOT CHECKED", last_error=kind)
+
     log(f"{r['cube']} | {r['id'][:12]} | {message}")
+
     if probe:
-        db.fail(r,message,"PROBE" if kind=="USER_STOP" else "PROBE_FAILED")
+        db.fail(r, message, "PROBE" if kind == "USER_STOP" else "PROBE_FAILED")
         return
-    if kind=="USER_STOP":
-        db.fail(r,message,"RETRY")
-    elif rid and needs_auth_recovery(exc,client.token):
-        db.request_relogin(rid,getattr(client,"auth_generation",0))
-        db.auth_retry(r,message)
-    elif kind=="AUTH_TOKEN_EXPIRED" and exc.http_status==200 and r["attempts"]<MAX_ATTEMPTS:
-        # A successful HTTP status can contain an explicit expired-token SOAP fault.
-        client.token=""
-        db.fail(r,message,"RETRY",1)
-    elif kind in ("ACCESS_DENIED","AUTH_TOKEN_EXPIRED"):
-        # Rejection after GenToken retry does not prove that a browser login is needed.
-        db.fail(r,message,"FAILED")
-    elif kind in ("RATE_LIMITED","SERVER_UNAVAILABLE","HTTP_500_UNKNOWN","AUTH_ENDPOINT_ERROR"):
-        minimum=min(120,5*(2**r["attempts"])) if kind in ("RATE_LIMITED","SERVER_UNAVAILABLE") else 5
-        delay=max(minimum,exc.delay,2**r["attempts"])
-        db.pressure(rid,delay)
-        db.fail(r,message,"RETRY" if r["attempts"]<MAX_ATTEMPTS else "FAILED",delay)
-    elif kind in ("RESPONSE_TOO_LARGE","SOAP_FAULT","QUERY_FAULT","QUERY_SCOPE_ERROR","RESPONSE_TIMEOUT","INVALID_QUERY") or late_reset:
-        scope=json.loads(r["scope_json"])
-        children=build_recovery_requests({**r,"scope":scope},db.profile(r["prep"],r["cube"]))
-        if not children or not db.activate_recovery_requests(r,message,children):
-            db.fail(r,message,"FAILED")
+
+    if kind == "USER_STOP":
+        db.fail(r, message, "RETRY")
+
+    elif rid and needs_auth_recovery(exc, client.token):
+        db.request_relogin(rid, getattr(client, "auth_generation", 0))
+        db.auth_retry(r, message)
+
+    elif (
+        kind == "AUTH_TOKEN_EXPIRED"
+        and exc.http_status == 200
+        and r["attempts"] < MAX_ATTEMPTS
+    ):
+        client.token = ""
+        db.fail(r, message, "RETRY", 1)
+
+    elif kind in ("ACCESS_DENIED", "AUTH_TOKEN_EXPIRED"):
+        db.fail(r, message, "FAILED")
+
+    elif kind in (
+        "RATE_LIMITED",
+        "SERVER_UNAVAILABLE",
+        "HTTP_500_UNKNOWN",
+        "AUTH_ENDPOINT_ERROR",
+    ):
+        minimum = (
+            min(120, 5 * (2 ** r["attempts"]))
+            if kind in ("RATE_LIMITED", "SERVER_UNAVAILABLE")
+            else 5
+        )
+
+        delay = max(minimum, exc.delay, 2 ** r["attempts"])
+
+        db.pressure(rid, delay)
+
+        db.fail(
+            r,
+            message,
+            "RETRY" if r["attempts"] < MAX_ATTEMPTS else "FAILED",
+            delay,
+        )
+
+    elif kind in (
+        "RESPONSE_TOO_LARGE",
+        "SOAP_FAULT",
+        "QUERY_FAULT",
+        "QUERY_SCOPE_ERROR",
+        "RESPONSE_TIMEOUT",
+        "INVALID_QUERY",
+    ) or late_reset:
+
+        scope = json.loads(r["scope_json"])
+
+        children = build_recovery_requests(
+            {**r, "scope": scope},
+            db.profile(r["prep"], r["cube"]),
+        )
+
+        if children:
+            if db.activate_recovery_requests(r, message, children):
+                size = len(scope["members"])
+
+                log(
+                    f"{r['cube']} | {r['id'][:12]} | "
+                    f"SPLIT X={size} -> "
+                    f"{size // 2} + {size - size // 2} | "
+                    f"Y/M unchanged"
+                )
+            else:
+                db.fail(r, message, "FAILED")
+
+        elif kind == "RESPONSE_TIMEOUT" and r["timeout"] < 600:
+            # Minimum request scope: retry once with a 10-minute timeout.
+            # Preserve request ID, MDX, payload, scope and checkpoint.
+            previous_timeout = r["timeout"]
+            extended_timeout = 600
+            retry_delay = 2
+
+            with db.transaction():
+                db._fence(r)
+
+                db.conn.execute(
+                    """
+                    UPDATE oic_requests
+                    SET timeout = ?,
+                        status = 'RETRY',
+                        error = ?,
+                        available_at = ?,
+                        owner = NULL,
+                        lease = NULL,
+                        expires = NULL
+                    WHERE id = ?
+                    """,
+                    (
+                        extended_timeout,
+                        message[:500],
+                        time.time() + retry_delay,
+                        r["id"],
+                    ),
+                )
+
+            log(
+                f"{r['cube']} | {r['id'][:12]} | "
+                f"EXTENDED TIMEOUT "
+                f"{previous_timeout}s -> {extended_timeout}s | "
+                f"X={len(scope['members'])} "
+                f"Y={len(scope['years'])} "
+                f"M={len(scope['measures'])} | "
+                f"RETRY in {retry_delay}s"
+            )
+
         else:
-            log(f"{r['cube']} | {r['id'][:12]} | SPLIT X={len(scope['members'])} -> {len(scope['members'])//2} + {len(scope['members'])-len(scope['members'])//2} | Y/M unchanged")
-    elif kind in ("NETWORK_ERROR","DNS_ERROR","CONNECTION_RESET","INVALID_XML","DATABASE_BUSY"):
-        if kind in ("NETWORK_ERROR","DNS_ERROR","CONNECTION_RESET"):
+            db.fail(r, message, "FAILED")
+
+    elif kind in (
+        "NETWORK_ERROR",
+        "DNS_ERROR",
+        "CONNECTION_RESET",
+        "INVALID_XML",
+        "DATABASE_BUSY",
+    ):
+        if kind in ("NETWORK_ERROR", "DNS_ERROR", "CONNECTION_RESET"):
             client.reconnect()
-        db.fail(r,message,"RETRY" if r["attempts"]<MAX_ATTEMPTS else "FAILED",2**r["attempts"])
-    elif kind=="SOURCE_VERSION_CHANGED":
-        db.fail(r,message,"NEEDS_REPREPARE")
+
+        db.fail(
+            r,
+            message,
+            "RETRY" if r["attempts"] < MAX_ATTEMPTS else "FAILED",
+            2 ** r["attempts"],
+        )
+
+    elif kind == "SOURCE_VERSION_CHANGED":
+        db.fail(r, message, "NEEDS_REPREPARE")
         db.stop(rid)
+
     else:
-        db.fail(r,message,"FAILED")
-        if kind in ("STORAGE_ERROR","DISK_FULL","DATABASE_WRITE_ERROR"):
+        db.fail(r, message, "FAILED")
+
+        if kind in ("STORAGE_ERROR", "DISK_FULL", "DATABASE_WRITE_ERROR"):
             db.stop(rid)
 
+    # Previously FAILED requests require separate requeueing.
+    # This handler only processes the currently claimed request.
 
 def execute_resilient(db,client,r,rid=None,owner=None,probe=False):
     started=time.monotonic()

@@ -4198,23 +4198,28 @@ def launch_terminal_ui(args, return_app: bool = False):
                 mode="test"
             )
 
-        def action_start_collection(self) -> None:
-            if self.busy or self.catalog_running or self.auth_check_running or self.query_one("#export_verified_catalog", Button).disabled:
+        def action_start_collection(self,jid=None) -> None:
+            if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
                 return
-            if self.active_run is not None:
-                self.info("Finish the active operation first.","warning")
+            try:
+                jobs=[j for j in read_applied_jobs()["jobs"] if j["status"]=="READY" and (jid is None or j["job_id"]==jid)]
+                if not jobs:
+                    self.info("No ready jobs; APPLY and JOB PLAN first.","warning")
+                    return
+                self.save_credentials()
+            except Exception as exc:
+                self.info(str(exc),"error")
                 return
-            self.save_credentials()
             self.cancel_auth_timer()
             self.stop_event.clear()
             self.set_busy(True)
             self.query_one("#status",Static).update("COLLECTING / Starting workers")
             self.query_one("#progress",ProgressBar).update(total=100,progress=0)
             self.all_collection_snapshot=None
-            self.all_collection_worker()
+            self.all_collection_worker(jobs,self.catalog_snapshot)
 
         @work(thread=True,group="all-collection",exclusive=True)
-        def all_collection_worker(self):
+        def all_collection_worker(self,jobs,catalogs):
             result=1
             error=None
             try:
@@ -4224,11 +4229,23 @@ def launch_terminal_ui(args, return_app: bool = False):
                     try:
                         db.initialize_schema()
                         recover_old_runs(db)
-                        result=run_extraction(db,stop_event=self.stop_event,
-                            on_progress=lambda snapshot: self.call_from_thread(self.all_collection_progress,snapshot))
+                        for job in jobs:
+                            if self.stop_event.is_set():
+                                break
+                            jid=job["job_id"]
+                            prep=job["preparation_id"]
+                            self.call_from_thread(self.job_operation_started,jid,"START COLLECTION")
+                            if db.coverage(prep)["percent"]==100 and db.all_work_finished(prep):
+                                result=0
+                                continue
+                            result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
+                                on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
+                            if result or self.stop_event.is_set() or db.active_runs():
+                                break
                     finally:
                         db.close()
             except Exception as exc:
+                result=1
                 error=str(exc)
             finally:
                 self.call_from_thread(self.all_collection_finished,result,error)
@@ -4249,14 +4266,16 @@ def launch_terminal_ui(args, return_app: bool = False):
             if export.get("status")=="EXPORTING":
                 state="EXPORTING"
             self.query_one("#status",Static).update(
-                f"COLLECTION / {state} / Jobs {t['jobs_done']}/{t['jobs']} / "
+                f"{self.active_job_id or '-'} / COLLECTION / {state} / Jobs {t['jobs_done']}/{t['jobs']} / "
                 f"Cells {t['covered']:,}/{t['planned']:,} / "
                 f"Running {t['running']} / Failed {t['failed']} / Splits {t['splits']} / "
                 + ("Excel deferred" if export.get("status")=="DEFERRED" else
                    f"Excel {export.get('status','-')} / {export.get('rows',0):,} rows / {export.get('files',0)} files"))
 
         def all_collection_finished(self,result,error):
+            self.active_job_id=None
             self.set_busy(False)
+            self.poll_jobs(force=True)
             self.watch_env_file()
             self.reload_member_summary()
             status="STOPPED" if self.stop_event.is_set() else "COMPLETED" if result==0 else "INCOMPLETE"
@@ -4966,6 +4985,245 @@ def launch_terminal_ui(args, return_app: bool = False):
         # ====================================================
         # MAIN WINDOW: CONFIG BRIDGE AND CATALOG DISCOVERY
         # ====================================================
+
+        def job_label(self,job):
+            c=job["config"]
+            keys=c.get("scope") or []
+            scope="ALL" if not keys or len(keys)==15 else ",".join(keys)
+            if job["status"]=="READY":
+                state=self.job_states.get(job["job_id"],"READY")
+            else:
+                state="PREPARING" if self.active_job_id==job["job_id"] else "ERROR" if job.get("error") else "REPLAN REQUIRED" if job.get("preparation_id") else "NOT PREPARED"
+            return f"{job['job_id']} {scope} | W:{c['workers']} X:{c['members_per_request']} Y:{c['years_per_request']} | {state}"
+
+        def adopt_legacy_plan(self):
+            """Adopt only a single unambiguous existing READY plan; never clone it."""
+            if JOB_LIST_PATH.exists():
+                return
+            import sqlite3
+            from oic_all_dim_prepare import inventory_fingerprint,normalize_settings
+            path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+            if not path.is_file():
+                return
+            try:
+                conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+                try:
+                    rows=conn.execute("""SELECT id,summary_json FROM oic_preparations WHERE catalog_hash=?
+                        AND status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
+                        AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)""",
+                        (inventory_fingerprint(self.catalog_snapshot),)).fetchall()
+                    if len(rows)!=1:
+                        if rows:
+                            self.info("Multiple legacy plans found; use --prep-id to resume the intended plan.","warning")
+                        return
+                    prep,raw=rows[0]
+                    settings=normalize_settings(json.loads(raw)["plan_settings"])
+                    settings["scope"]=[k for k in self.catalog_snapshot if conn.execute(
+                        "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
+                finally:
+                    conn.close()
+                with applied_list_write_lock(JOB_LIST_PATH):
+                    if JOB_LIST_PATH.exists():
+                        return
+                    data=read_applied_jobs()
+                    now=datetime.now(timezone.utc).isoformat()
+                    data["jobs"].append(dict(job_id=next_job_id(data),config=settings,status="READY",
+                        preparation_id=prep,created_at=now,updated_at=now,error=None))
+                    save_applied_jobs(JOB_LIST_PATH,data)
+                self.info(f"Existing plan adopted as J001 | {prep[:12]} | original checkpoints retained","success")
+            except Exception as exc:
+                self.info(f"Existing plan not adopted: {exc}","warning")
+
+        def poll_jobs(self,force=False):
+            try:
+                data=read_applied_jobs()
+                if not force and data["revision"]==self.job_revision:
+                    return
+                self.applied_jobs=data["jobs"]
+                self.job_revision=data["revision"]
+                self.job_states=job_statuses(self.applied_jobs)
+                self.update_query_summary()
+                self.update_pending_job_summary()
+                self._job_last_error=None
+            except Exception as exc:
+                message=str(exc)
+                if getattr(self,"_job_last_error",None)!=message:
+                    self.info(f"Job list: {message}","warning")
+                self._job_last_error=message
+
+        def update_pending_job_summary(self):
+            from textual.widgets.option_list import Option
+            listing=self.query_one("#pending_job_list",OptionList)
+            previous=listing.highlighted_option
+            focused=previous.id if previous else None
+            items=[j for j in self.applied_jobs if j["status"]=="PENDING"]
+            listing.clear_options()
+            for j in items:
+                listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+            ids=[j["job_id"] for j in items]
+            if ids:
+                listing.highlighted=ids.index(focused) if focused in ids else 0
+            self.query_one("#pending_job_title",Static).update(f"PENDING JOBS — {len(items)} JOB")
+
+        def manage_job(self,jid,action):
+            if self.busy or self.active_run is not None or self.catalog_running:
+                return
+            if action=="edit":
+                self.open_job_designer(jid)
+                return
+            try:
+                from oic_all_dim import supervisor_lock
+                with supervisor_lock(), applied_list_write_lock(JOB_LIST_PATH):
+                    data=read_applied_jobs()
+                    entries=data["jobs"]
+                    index=next(i for i,j in enumerate(entries) if j["job_id"]==jid)
+                    if action=="remove":
+                        entries.pop(index)
+                    elif action in ("up","down"):
+                        group=[i for i,j in enumerate(entries) if j["status"]==entries[index]["status"]]
+                        offset=group.index(index)+(-1 if action=="up" else 1)
+                        if not 0<=offset<len(group):
+                            return
+                        other=group[offset]
+                        entries[index],entries[other]=entries[other],entries[index]
+                    save_applied_jobs(JOB_LIST_PATH,data)
+                self.poll_jobs(force=True)
+            except Exception as exc:
+                self.info(f"{jid}: {exc}","warning")
+
+        def open_job_designer(self,jid=None):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            try:
+                from oic_parallel_collector import launch_terminal_window
+                command=[sys.executable,str(Path(__file__).resolve()),"--job-designer","--jobs-file",str(JOB_LIST_PATH)]
+                if jid:
+                    command+=["--edit-job",jid]
+                launch_terminal_window([command],title="OIC | Job Designer",cwd=BASE_DIR,
+                    tab_titles=["OIC | Job Designer"],keep_open=False,maximized=True)
+            except Exception as exc:
+                self.info(f"Job Designer launch failed: {exc}","error")
+
+        def action_prepare_pending_jobs(self):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            try:
+                pending=[j for j in read_applied_jobs()["jobs"] if j["status"]=="PENDING"]
+            except Exception as exc:
+                self.info(str(exc),"error")
+                return
+            if not pending:
+                self.info("Apply a job in JOB DESIGNER first.","warning")
+                return
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.prepare_running=True
+            self.set_busy(True)
+            self.prepare_pending_jobs_worker(pending,self.catalog_snapshot)
+
+        @work(thread=True,group="prepare-jobs",exclusive=True)
+        def prepare_pending_jobs_worker(self,pending,catalogs):
+            from oic_all_dim import prepare_from_collector
+            errors=[]
+            completed=0
+            try:
+                for job in pending:
+                    if self.stop_event.is_set():
+                        break
+                    jid=job["job_id"]
+                    self.call_from_thread(self.job_operation_started,jid,"PREPARING")
+                    summary={}
+                    def progress(event,**data):
+                        if event=="summary":
+                            summary.update(data["summary"])
+                        self.call_from_thread(self.prepare_progress,event,data)
+                    error=None
+                    prep=None
+                    try:
+                        result=prepare_from_collector(catalogs,None,progress,self.stop_event,mode="plan",
+                            settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
+                        prep=summary.get("preparation") if result==0 else None
+                        if not prep:
+                            error="Plan incomplete or stopped"
+                    except Exception as exc:
+                        error=str(exc)
+                    with applied_list_write_lock(JOB_LIST_PATH):
+                        data=read_applied_jobs()
+                        item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
+                        if item!=job:
+                            raise RuntimeError(f"{jid} changed during preparation; saved plan retained")
+                        if prep:
+                            item.update(preparation_id=prep,status="READY",error=None)
+                            completed+=1
+                        else:
+                            item["error"]=error
+                            errors.append(f"{jid}: {error}")
+                        save_applied_jobs(JOB_LIST_PATH,data)
+                    self.call_from_thread(self.poll_jobs,True)
+                    if self.stop_event.is_set():
+                        break
+            except Exception as exc:
+                errors.append(str(exc))
+            finally:
+                self.call_from_thread(self.pending_jobs_finished,completed,errors)
+
+        def job_operation_started(self,jid,state):
+            self.active_job_id=jid
+            self.query_one("#status",Static).update(f"{jid} / {state}")
+            self.update_pending_job_summary()
+
+        def pending_jobs_finished(self,completed,errors):
+            self.active_job_id=None
+            self.prepare_running=False
+            self.set_busy(False)
+            self.poll_jobs(force=True)
+            self.reload_member_summary()
+            self.query_one("#status",Static).update(f"JOB PLAN / {completed} READY / {len(errors)} ERRORS")
+            for error in errors:
+                self.info(error,"warning")
+
+        def action_export_catalog(self):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            if not any(fields for _,_,fields in self.catalog_snapshot.values()):
+                self.info("CATALOG REQUIRED","warning")
+                return
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.set_busy(True)
+            self.export_catalog_worker(self.catalog_snapshot)
+
+        @work(thread=True,group="export-catalog",exclusive=True)
+        def export_catalog_worker(self,catalogs):
+            from oic_all_dim import export_catalog_excel,supervisor_lock
+            result=None
+            error=None
+            try:
+                with supervisor_lock():
+                    result=export_catalog_excel(catalogs,on_progress=lambda message:self.call_from_thread(
+                        self.catalog_export_progress,message),stop=self.stop_event.is_set)
+            except Exception as exc:
+                error=str(exc)
+            finally:
+                self.call_from_thread(self.export_catalog_finished,result,error)
+
+        def catalog_export_progress(self,message):
+            self.query_one("#status",Static).update(message)
+
+        def export_catalog_finished(self,result,error):
+            self.set_busy(False)
+            label=f"EXPORT CATALOG / SAVED | {result['path']} | {result['sheets']}" if result else f"EXPORT CATALOG / {error}"
+            self.query_one("#status",Static).update(label)
+            self.info(label,"success" if result else "error")
+
+        def resume_selected_item(self):
+            if self.busy or self.active_run is not None:
+                return
+            selected=self.query_one("#applied_query_list",OptionList).highlighted_option
+            if selected and selected.id.startswith("J"):
+                self.action_start_collection(selected.id)
+            else:
+                self.resume_selected_query(selected.id if selected else None)
 
         def selection_file(self) -> Path:
             return resolve_output_path(self.output_value()) / "applied_queries.json"
@@ -5683,7 +5941,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.active_run = None
                 self.info(f"Cannot start batch: {type(exc).__name__}: {exc}", "error")
 
-        def resume_selected_query(self) -> None:
+        def resume_selected_query(self,qid=None) -> None:
             if self.busy or self.catalog_running or self.query_one("#export_verified_catalog", Button).disabled:
                 return
             if self.active_run is not None:
@@ -5694,9 +5952,9 @@ def launch_terminal_ui(args, return_app: bool = False):
             eligible = sorted((p for p in runs_dir.glob("*")
                                if (p / "batch_config.json").is_file()),
                               reverse=True) if runs_dir.is_dir() else []
-            path = self.last_run_path if self.last_run_path and (
-                self.last_run_path / "batch_config.json").is_file() else (
-                eligible[0] if eligible else None)
+            if qid:
+                eligible=[p for p in eligible if any(q.get("query_id")==qid for q in json.loads((p/"batch_config.json").read_text(encoding="utf-8")).get("queries",[]))]
+            path = self.last_run_path if self.last_run_path in eligible else (eligible[0] if eligible else None)
             if path is None:
                 self.info("No previous batch to resume.", "warning")
                 return

@@ -4,6 +4,44 @@
 
 > ต้องมีบัญชีและสิทธิ์เข้าใช้งานเว็บไซต์ OIC ตามปกติ โปรแกรมนี้ไม่ใช่เครื่องมือข้ามขั้นตอน Login
 
+## OpenTUI interface (three windows)
+
+Main, Query Designer and Job Designer now share a single OpenTUI React/TypeScript source, `oic_ui.tsx`. Python owns the existing operations, credentials, checkpoints, MDX, XMLA, SQLite and Excel. The UI communicates with its own Python process over UTF-8 JSONL; it does not start a web server. Existing worker terminals remain unchanged.
+
+### Windows installation (once)
+
+Keep your existing Python virtual environment and dependencies. Install Bun in addition:
+
+```powershell
+winget install Oven-sh.Bun
+```
+
+Open a new terminal, enter the repository, activate your existing `.venv` if applicable, then run:
+
+```powershell
+bun --version
+bun install
+python oic_collector.py
+```
+
+Use a Bun version supported by OpenTUI 0.9.10 (Bun 1.3.14+ on Windows x64; Windows ARM64 requires the appropriate native package and Bun version). Do not omit optional native dependencies. The pinned direct dependencies are specified in `package.json`. A real `bun.lock` is produced by `bun install`; it has not been generated in the source-edit environment. Once generated, use `bun install --frozen-lockfile` for subsequent reproducible installations.
+
+### Start and control
+
+- Double-click `START_OIC.bat` or run `python oic_collector.py` (also `--cli`). The same Python launcher starts Bun and the matching Python backend automatically.
+- Main → สร้างคำขอ opens Query Designer; Main → สร้างงาน opens Job Designer, both in dedicated Windows Terminal windows. Direct commands: `python oic_collector.py --designer` and `python oic_collector.py --job-designer`.
+- `python oic_collector.py --job-designer --edit-job J001` opens an existing job. Scope buttons select individual cells, entire rows/columns, or all available cubes. Prepared scope remains locked.
+- The main workspace has a combined catalog/inventory table, Applied/Pending lists, compact operation monitor, and activity log. Ctrl +/- is handled by the terminal; OpenTUI responds to actual terminal rows and columns. Ctrl+S requests a stop; Ctrl+Q requests a safe close.
+- Query preview and job planning remain local. Refresh, verification, member discovery and extraction use the existing authentication and collection engines. STOP requests the existing graceful stop; force stop applies only to a custom query batch owned by this frontend.
+- An active collection from another process is displayed/guarded rather than forcibly taken over. Stop it in its owning window before starting new work. Existing JSON files, SQLite schema, raw XML, and checkpoints are retained.
+- Settings shows authentication metadata only. To replace JWT/Cookie, edit `.env` externally while all operations are stopped, then reload. Existing secrets are not sent to the renderer; the UI supports explicit clearing and changing the output directory.
+
+### Legacy and diagnostics
+
+Use `python oic_collector.py --legacy-ui` for the previous Textual main interface (combine with `--designer` or `--job-designer` for its designer screens). `--headless`, `--test-only`, worker commands and `START_OIC_AUTH.bat` retain their existing behavior. The remainder of this README describes the existing engine and legacy workflow; OpenTUI uses equivalent Thai action labels.
+
+Run `bun run typecheck` after installing dependencies. Windows native rendering, Thai text width, resize, process shutdown, and end-to-end operation integration require local verification. No CI or new test files are included in this migration.
+
 ## 1. เตรียมเครื่อง (ครั้งแรกครั้งเดียว)
 
 1. ติดตั้ง [Python 3](https://www.python.org/downloads/windows/) และเลือก **Add Python to PATH** ระหว่างติดตั้ง
@@ -60,7 +98,7 @@ OIC_OUTPUT_DIR=output
 
 ## 4. เปิดโปรแกรมด้วยการดับเบิลคลิก
 
-ดับเบิลคลิก **`START_OIC.bat`** ในโฟลเดอร์โปรแกรม ระบบจะค้นหา Python และเปิด **Terminal UI** (ใช้ Windows Terminal แบบเต็มจอหากติดตั้งไว้)
+ดับเบิลคลิก **`START_OIC.bat`** ในโฟลเดอร์โปรแกรม ระบบจะค้นหา Python และเปิด **OpenTUI** ผ่าน Python Launcher (ติดตั้ง Bun และ Dependencies ตามขั้นตอนด้านบนก่อน)
 
 > **Terminal UI เปิดได้แม้ JWT หรือ Cookie หมดอายุ** ไม่ต้องตรวจ Session ให้ผ่านก่อนจึงจะเปิดโปรแกรม
 

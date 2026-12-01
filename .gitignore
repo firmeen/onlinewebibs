@@ -8,3 +8,7 @@ __pycache__/
 venv/
 *.txt
 catalog*
+
+# OpenTUI local dependencies
+node_modules/
+*.tsbuildinfo

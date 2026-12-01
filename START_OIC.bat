@@ -4,6 +4,7 @@ setlocal EnableExtensions
 REM START_OIC.bat
 REM Place this file in the same folder as oic_collector.py
 
+set "PYTHON_ARGS="
 cd /d "%~dp0" || exit /b 1
 title OIC XMLA Collector
 
@@ -55,7 +56,8 @@ where py.exe >nul 2>&1
 if not errorlevel 1 (
     py -3 --version >nul 2>&1
     if not errorlevel 1 (
-        set "PYTHON=py -3"
+        set "PYTHON=py.exe"
+        set "PYTHON_ARGS=-3"
         goto :RUN
     )
 )
@@ -75,11 +77,12 @@ pause
 exit /b 1
 
 REM --------------------------------------------------
-REM Run OIC Terminal UI
+REM Run the Python launcher (OpenTUI / Bun dependencies are checked in Python)
 REM --------------------------------------------------
 
 :RUN
-%PYTHON% "oic_collector.py"
+"%PYTHON%" %PYTHON_ARGS% "oic_collector.py"
+set "OIC_EXIT=%ERRORLEVEL%"
 
 if errorlevel 1 (
     echo.
@@ -87,5 +90,4 @@ if errorlevel 1 (
     pause
 )
 
-endlocal
-exit /b 0
+endlocal & exit /b %OIC_EXIT%

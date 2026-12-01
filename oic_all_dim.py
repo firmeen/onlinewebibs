@@ -590,7 +590,11 @@ def needs_auth_recovery(exc, token=None):
 
 
 def launch_auth_supervisor(stop=lambda:False,on_wait=None,once=False,force=False,expected=None):
-    """Wait for an isolated recovery process; no auth.lock is held by the parent."""
+    """Wait for an isolated recovery process; no auth.lock is held by the parent.
+
+    The child validates the latest shared pair (including any change from expected)
+    before login, rather than passing credentials through process arguments.
+    """
     OUTPUT.mkdir(parents=True,exist_ok=True)
     control=OUTPUT/("auth_control_"+uuid.uuid4().hex)
     control.mkdir()
@@ -620,6 +624,8 @@ def launch_auth_supervisor(stop=lambda:False,on_wait=None,once=False,force=False
                     on_wait()
                 time.sleep(.5)
             if stop() or proc.returncode==130:
+                auth_event("STOPPED",recovery=True,supervisor_pid=None,next_retry_at=None,
+                           cookie_status="NOT CHECKED")
                 raise CollectionError("USER_STOP")
             if proc.returncode==0:
                 cookie,token=credential_values()
@@ -631,6 +637,7 @@ def launch_auth_supervisor(stop=lambda:False,on_wait=None,once=False,force=False
                     log("AUTH | Recovery verified; shared credentials ready",auth=True)
                     return cookie,token
             if once:
+                auth_event("ERROR",recovery=True,supervisor_pid=None,next_retry_at=None)
                 raise CollectionError("AUTH_COOKIE_EXPIRED","Authentication attempt failed; see auth_recovery.log")
             auth_event("AUTH_RETRY_WAIT",recovery=True,supervisor_pid=None,
                        last_error="SUPERVISOR_EXIT",next_retry_at=time.time()+60)
@@ -912,6 +919,9 @@ class OICClient:
             if (periodic and rejected_token is None and jwt_exp(self.token)>now+TOKEN_REFRESH_MARGIN
                     and time.monotonic()-self.last_auth_check<SESSION_RECHECK_SECONDS):
                 return
+            not_before=float(auth_status().get("retry_not_before") or 0)
+            if not_before>time.time():
+                raise CollectionError("RATE_LIMITED","GenToken cooldown active",not_before-time.time(),endpoint="GEN_TOKEN",http_status=429)
             self.observe("AUTH REFRESH",stage_timeout=45)
             auth_event("REFRESHING",cookie_status="CHECKING")
             if not self.cookie:
@@ -1970,7 +1980,7 @@ class CollectionMonitor:
             Text(f"Cells {t['covered']:,}/{t['planned']:,}  |  {pct:.2f}%"),rich_progress(t["covered"],t["planned"]),
             Text(f"Saved requests {t['committed']}  |  Pending {t['pending']}  |  Running {t['running']}  |  Failed {t['failed']}"),
             Text(f"AUTH {auth.get('state','IDLE')} | JWT remaining {max(0,int(jwt_exp(credential_values()[1])-time.time()))}s | Refreshes {auth.get('refresh_count',0)} | Re-logins {auth.get('relogin_count',0)}"),
-            Text(f"AUTH SUPERVISOR | Attempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)} | Next retry {max(0,int((auth.get('next_retry_at') or time.time())-time.time()))}s | Last failure {auth.get('last_failure_reason') or '-'}"),
+            Text(f"AUTH SUPERVISOR | Attempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)} | Next retry {max(0,int((auth.get('next_retry_at') or time.time())-time.time())) if auth.get('next_retry_at') else '-'}s | Last failure {auth.get('last_failure_stage') or '-'} / {auth.get('last_failure_reason') or '-'} | Cleanup {auth.get('cleanup_status') or '-'}"),
             Text(f"Request attempts {t['attempts']} (plan lifetime)  |  {t['run_cells']/duration:,.0f} cells/s (this run)  |  Saved XML {t['committed_bytes']/1048576:.2f} MiB"),
             Text("Excel: deferred until collection stops" if export["status"]=="DEFERRED" else
                  f"Excel: {export['status']} | Requests {export['requests']}/{export['total_requests']} | Rows {export['rows']:,} | Files {export['files']}"+

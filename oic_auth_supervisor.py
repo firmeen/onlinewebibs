@@ -38,7 +38,7 @@ BLOCKED = {
     "ACCESS_DENIED", "TLS_ERROR",
 }
 # Ambiguous login failures may indicate an invalid password without a known dialog.
-AMBIGUOUS = {"LOGIN_TIMEOUT", "UNKNOWN_FAILURE", "DRIVER_ERROR", "NO_RESULT"}
+AMBIGUOUS = {"LOGIN_TIMEOUT", "UNKNOWN_FAILURE", "DRIVER_ERROR", "NO_RESULT", "FRESH_SESSION_REJECTED"}
 TRANSIENT = {
     "CREATE_BROWSER_TIMEOUT", "OPEN_CUBE_TIMEOUT", "CAPTURE_GENTOKEN_TIMEOUT",
     "UPDATE_ENV_TIMEOUT", "BROWSER_TIMEOUT", "INVALID_TOKEN", "ENV_WRITE_FAILED",
@@ -80,12 +80,12 @@ def read_result(path):
         return {}
 
 
-def cleanup_browser(profile, child=None):
+def cleanup_browser(profile, child=None, tracked=None):
     """Only terminate the auth attempt's child tree and exact dedicated profile."""
     profile = Path(profile).resolve()
     if profile.parent != PROFILE_ROOT.resolve():
         return False
-    targets = {}
+    targets = dict(tracked or {})
     if child is not None and child.poll() is None:
         try:
             root = psutil.Process(child.pid)
@@ -162,6 +162,7 @@ def run_auth_attempt(args):
         "--result-file", str(result_path), "--profile-dir", str(profile),
     ]
     child = None
+    tracked = {}
     started = time.monotonic()
     result = {"success": False, "stage": "CREATE_BROWSER", "error_code": "NO_RESULT"}
     try:
@@ -171,6 +172,11 @@ def run_auth_attempt(args):
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         while child.poll() is None:
+            try:
+                for proc in psutil.Process(child.pid).children(recursive=True):
+                    tracked[proc.pid] = proc
+            except psutil.Error:
+                pass
             if stop_requested(args):
                 result.update(error_code="USER_STOP")
                 return result, profile
@@ -193,7 +199,7 @@ def run_auth_attempt(args):
     finally:
         result["attempt_seconds"] = round(time.monotonic() - started, 1)
         if not result.get("success"):
-            result["cleanup_status"] = "COMPLETED" if cleanup_browser(profile, child) else "INCOMPLETE"
+            result["cleanup_status"] = "COMPLETED" if cleanup_browser(profile, child, tracked) else "INCOMPLETE"
 
 
 def validate_credentials(args):
@@ -212,7 +218,7 @@ def validate_credentials(args):
 def wait_for_retry(args, delay, expected, config, not_before=0):
     deadline = time.monotonic() + delay if delay is not None else None
     while not stop_requested(args):
-        manual = auth_retry_requested()
+        manual = auth_retry_requested() if time.time() >= not_before else False
         changed = credential_values() != expected or login_config() != config
         if time.time() >= not_before:
             if manual or changed:
@@ -230,12 +236,10 @@ def login_config():
 
 def recover_session(args):
     started = time.time()
-    attempt = 0
     failures = 0
     ambiguous = 0
     force = args.force
     pending_profile = None
-    needs_validation = True
     auth_retry_requested()  # discard a stale manual request from an earlier recovery
     try:
         while not stop_requested(args):
@@ -268,24 +272,34 @@ def recover_session(args):
                     if exc.kind == "USER_STOP":
                         break
                     error, retry_after = exc.kind, exc.delay
+            # A just-created session rejected by GenToken is not a reason to loop
+            # immediately through another browser login. Back off first.
+            if pending_profile is not None and error == "AUTH_COOKIE_EXPIRED":
+                cleanup_browser(pending_profile)
+                pending_profile = None
+                error, stage = "FRESH_SESSION_REJECTED", "VALIDATE"
             # Only a confirmed expired session (or explicit manual force) warrants a new login.
             if force or error == "AUTH_COOKIE_EXPIRED":
+                forced_attempt = force
                 force = False
-                if pending_profile is not None:
-                    cleanup_browser(pending_profile)
-                    pending_profile = None
+                recent_login = float(auth_status().get("last_login") or 0)
+                if not forced_attempt and time.time() - recent_login < 60:
+                    report_status("AUTH_RETRY_WAIT", next_retry_at=recent_login+60,
+                                  recovery_started_at=started, cookie_status="REJECTED")
+                    if not wait_for_retry(args, 60, expected, config, recent_login+60):
+                        break
+                    continue
                 if not all(config) or not (PROJECT_ROOT / "oic_auth.py").is_file():
                     error, stage = "CONFIG_MISSING", "LOAD_CREDENTIALS"
                 else:
                     try:
                         with authentication_lock(lambda: stop_requested(args)):
                             # A changed pair must be validated before another browser login.
-                            if not args.force and credential_values() != expected:
+                            if not forced_attempt and credential_values() != expected:
                                 continue
                             if not cleanup_previous_browsers():
                                 error, stage = "BROWSER_CLEANUP_FAILED", "CLEANUP"
                             else:
-                                attempt += 1
                                 report_status("RELOGIN_RUNNING", cookie_status="CHECKING",
                                               recovery_started_at=started, next_retry_at=None,
                                               relogin_attempts=auth_status().get("relogin_attempts", 0)+1)
@@ -309,7 +323,7 @@ def recover_session(args):
                             break
                         error, retry_after = exc.kind, exc.delay
             failures += 1
-            if error in AMBIGUOUS or error not in TRANSIENT | BLOCKED:
+            if error in AMBIGUOUS or error not in (TRANSIENT | BLOCKED):
                 ambiguous += 1
             else:
                 ambiguous = 0
@@ -326,6 +340,7 @@ def recover_session(args):
                           last_failure_stage=stage, last_failure_at=time.time(),
                           retry_not_before=retry_not_before)
             if args.once:
+                report_status("ERROR", next_retry_at=None, last_error=error)
                 return 1
             # A change written by this attempt is not a new external retry signal.
             if not wait_for_retry(args, delay, credential_values(), login_config(), retry_not_before):

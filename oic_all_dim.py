@@ -1806,8 +1806,7 @@ def collection_snapshot(conn,rid):
     for row in groups:
         cube,job,status,n,cells,attempts=row
         totals["attempts"]+=attempts
-        if status=="REPLACED":
-            totals["splits"]+=n
+        # Replanned requests are retired pages, not timeout/scope splits.
         if status in ("STANDBY","REPLACED","PROBE","PROBE_FAILED"):
             continue
         c=cubes.setdefault(cube,{"planned":0,"covered":0})
@@ -1825,6 +1824,7 @@ def collection_snapshot(conn,rid):
             totals["running"]+=n
         else:
             totals["pending"]+=n
+    totals["splits"]=conn.execute("SELECT count(*) FROM oic_requests WHERE prep=? AND status='REPLACED' AND coalesce(error,'') NOT LIKE 'REPLAN:%'",(prep,)).fetchone()[0]
     totals["jobs"]=conn.execute("SELECT count(*) FROM oic_jobs WHERE prep=?",(prep,)).fetchone()[0]
     totals["jobs_done"]=sum(j["planned"]>0 and j["covered"]==j["planned"] and not j["failed"] for j in jobs.values())
     totals["jobs_failed"]=sum(j["failed"] for j in jobs.values())

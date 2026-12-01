@@ -3192,7 +3192,9 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one(
                 "#jwt_status",
                 Static,
-            ).update(jwt_content)
+            ).update(Text.assemble((jwt_status,f"bold {jwt_color}"),"  |  "+str(details["remaining"]),
+                                   "\nExpires: "+str(details["expires"]),
+                                   f"\nRefreshes: {auth.get('refresh_count',0)}"))
 
             cookie_colors = {
                 "VALID": "#79c7aa",
@@ -3252,7 +3254,15 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one(
                 "#cookie_status",
                 Static,
-            ).update(cookie_content)
+            ).update(Text.assemble((self.cookie_state,f"bold {cookie_color}"),
+                                    "\nLast check: "+str(self.cookie_checked_at),
+                                    f"\nRe-logins: {auth.get('relogin_count',0)}"))
+            self.query_one("#auth_runtime",Static).update(Text(
+                f"{self.auth_operation} | AUTO ENABLED\nAttempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)}"+
+                (f" | Retry {max(0,int(auth['next_retry_at']-time.time()))}s" if auth.get("next_retry_at") else "")))
+            self.query_one("#auth_details",Static).update(
+                Text.assemble(("JWT DETAILS\n","bold #c9b996"),jwt_content,
+                              ("\nCOOKIE DETAILS\n","bold #c9b996"),cookie_content))
 
         # ====================================================
         # CONFIGURATION LOAD
@@ -3761,13 +3771,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     "error",
                 )
 
-                self.query_one(
-                    "#status",
-                    Static,
-                ).update(
-                    "AUTHENTICATION REQUIRED / "
-                    "Edit Cookie and retry"
-                )
+                # Keep session failures in the auth cards and log, not the operation monitor.
 
                 # A confirmed expired session can use the existing browser login once.
                 if isinstance(error,OICSessionExpired) and not getattr(self,"auto_start_attempted",False):
@@ -3944,6 +3948,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one("#status",Static).update("COLLECTING / Starting workers")
             self.query_one("#progress",ProgressBar).update(total=100,progress=0)
             self.all_collection_snapshot=None
+            self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
             self.all_collection_worker(jobs,self.catalog_snapshot)
 
         @work(thread=True,group="all-collection",exclusive=True)
@@ -4011,6 +4016,12 @@ def launch_terminal_ui(args, return_app: bool = False):
             export=t.get("excel_export",{})
             if export.get("status")=="EXPORTING":
                 state="EXPORTING"
+            elapsed=max(0,time.time()-run["created_at"])
+            speed=t.get("run_cells",0)/elapsed if elapsed>0 else 0
+            remaining=max(0,t["planned"]-t["covered"])
+            eta=(f"{int(remaining/speed)//3600}h {int(remaining/speed)%3600//60:02d}m") if speed>0 and remaining and state=="RUNNING" else "—"
+            self.query_one("#collection_metrics",Static).update(
+                f"WORKER SLOTS {t['running']}/{run['workers']} | RUN AVG {speed:,.1f} cells/s | ETA (run avg) {eta}")
             self.query_one("#status",Static).update(
                 f"{self.active_job_id or '-'} / COLLECTION / {state} / Jobs {t['jobs_done']}/{t['jobs']} / "
                 f"Cells {t['covered']:,}/{t['planned']:,} / "
@@ -4021,6 +4032,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         def all_collection_finished(self,outcomes,total,error):
             self.active_job_id=None
             self.set_busy(False)
+            self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
             self.poll_jobs(force=True)
             self.watch_env_file()
             self.reload_member_summary()
@@ -5442,81 +5454,70 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.update_member_summary()
 
         def update_member_summary(self) -> None:
-            snapshot = self.member_inventory
-            panel = self.query_one("#member_status", Static)
-            if snapshot.get("error"):
-                panel.update("MEMBER INVENTORY | SUMMARY UNAVAILABLE\n" + snapshot["error"])
-                return
-            total_saved = total_expected = total_dims = total_done = 0
-            counted = partial = failed = ready = available = unresolved_views = unresolved_measures = 0
-            lines = []
-            for code in QUERY_PROFILES:
-                values = []
-                for kind in CUBE_TYPES:
-                    cube = snapshot["cubes"].get(f"{code}/{kind}", {})
-                    if not cube.get("available"):
-                        values.append(f"{kind}: {'N/A' if cube.get('availability') == 'NOT_AVAILABLE' else 'MISSING'}")
-                        continue
-                    available += 1
-                    unresolved_views += cube.get("unresolved_views", 0)
-                    unresolved_measures += cube.get("unresolved_measures", 0)
-                    states = list(cube["hierarchies"].values())
-                    saved = sum(v["saved"] for v in states)
-                    expected = sum(v["expected"] for v in states if v["expected"] is not None)
-                    done = sum(v["status"] in ("COMPLETE", "EMPTY") for v in states)
-                    n = cube["total"]
-                    total_saved += saved
-                    total_expected += expected
-                    total_dims += n
-                    total_done += done
-                    counted += sum(v["expected"] is not None for v in states)
-                    partial += sum(v["status"] == "PARTIAL" for v in states)
-                    failed += sum(v["status"] == "FAILED" or bool(v.get("error")) for v in states)
-                    ready += bool(n and done == n and not cube.get("unresolved_views", 0))
-                    values.append(f"{kind}: {saved:,} ({done}/{n})")
-                lines.append(f"{code}  " + "  |  ".join(values))
-            title = "MEMBER INVENTORY | WEB DIMENSIONS ONLY"
-            if not snapshot.get("prep"):
-                title += " / MULTI-PREPARATION" if any(c.get("source_preparation") for c in snapshot["cubes"].values()) else " / NOT PREPARED"
-            panel.update(
-                title + "\n"
-                f"SAVED: {total_saved:,} | EXPECTED (COUNTED): {total_expected:,} | COUNTS: {counted:,}/{total_dims:,}\n"
-                f"HIERARCHIES: {total_done:,}/{total_dims:,} | PARTIAL: {partial:,} | FAILED: {failed:,} | READY CUBES: {ready}/{available}\n"
-                f"UNRESOLVED VIEWS: {unresolved_views:,} | MEASURES: {unresolved_measures:,}\n"
-                + "\n".join(lines))
+            self.update_catalog_summary()
 
         def update_catalog_summary(self) -> None:
-            totals = dict(total=0, verified=0, mapped=0, unverified=0,
-                          unsupported=0, selectable=0)
-            available = views = measures = 0
-            lines = []
+            from rich.table import Table
+            totals=dict(total=0,verified=0,mapped=0,unverified=0,unsupported=0,selectable=0)
+            saved=expected=done=hierarchies=counted=partial=failed=ready=available=0
+            views=measures=unresolved_views=unresolved_measures=0
+            snapshot=self.member_inventory
+            matrix=Table(box=None,expand=True,padding=(0,1),show_header=True,header_style="bold #91d1e3")
+            matrix.add_column("CLASS",no_wrap=True,width=6)
+            for kind in CUBE_TYPES:
+                matrix.add_column(kind,ratio=1)
             for code in QUERY_PROFILES:
-                values = []
+                cells=[]
                 for kind in CUBE_TYPES:
-                    profile, catalog, _ = self.catalog_snapshot[f"{code}/{kind}"]
-                    summary = catalog_verification_summary(catalog)
-                    status = profile["availability"]
-                    self.catalog_statuses[f"{code}/{kind}"] = status
-                    available += status == "AVAILABLE" and bool(catalog.get("web_scope_ready"))
-                    if status == "NOT_AVAILABLE" or not catalog.get("web_scope_ready"):
-                        values.append(f"{kind}: {status} / NO WEB CATALOG")
+                    key=f"{code}/{kind}"
+                    profile,catalog,_=self.catalog_snapshot.get(key,({}, {}, []))
+                    status=profile.get("availability","UNKNOWN")
+                    self.catalog_statuses[key]=status
+                    inventory=snapshot.get("cubes",{}).get(key,{})
+                    if status=="NOT_AVAILABLE":
+                        cells.append(Text("N/A",style="#8599a5"))
                         continue
-                    views += catalog.get("view_count", 0)
-                    measures += catalog.get("data_count", 0)
-                    for key in totals:
-                        totals[key] += summary[key]
-                    values.append(f"{kind}: {summary['verified']}/{summary['total']}"
-                                  f" ({status})")
-                lines.append(f"{code}  " + "  |  ".join(values))
-            coverage = 100 * totals["verified"] / totals["total"] if totals["total"] else 0
-            self.query_one("#catalog_status", Static).update(
-                "WEB FIELD CATALOG | GETSTRUCTURE ONLY\n"
-                f"FIELDS: {totals['total']:,} | VERIFIED: {totals['verified']:,} "
-                f"({coverage:.2f}%) | MAPPED: {totals['mapped']:,} | "
-                f"UNVERIFIED: {totals['unverified']:,} | UNSUPPORTED: {totals['unsupported']:,}\n"
-                f"VIEWS: {views:,} | MEASURES: {measures:,} | SELECTABLE: {totals['selectable']:,} | CUBES AVAILABLE: "
-                f"{available}/{len(QUERY_PROFILES) * len(CUBE_TYPES)}\n"
-                + "\n".join(lines))
+                    if not catalog.get("web_scope_ready"):
+                        cells.append(Text("CATALOG REQUIRED" if status=="AVAILABLE" else status,style="#dfbf86"))
+                        continue
+                    summary=catalog_verification_summary(catalog)
+                    available+=status=="AVAILABLE"
+                    views+=catalog.get("view_count",0)
+                    measures+=catalog.get("data_count",0)
+                    for k in totals:
+                        totals[k]+=summary[k]
+                    states=list(inventory.get("hierarchies",{}).values())
+                    n=inventory.get("total")
+                    complete=sum(v["status"] in ("COMPLETE","EMPTY") for v in states)
+                    saved+=sum(v["saved"] for v in states)
+                    expected+=sum(v["expected"] for v in states if v["expected"] is not None)
+                    done+=complete
+                    hierarchies+=n or 0
+                    counted+=sum(v["expected"] is not None for v in states)
+                    partial+=sum(v["status"]=="PARTIAL" for v in states)
+                    failed+=sum(v["status"]=="FAILED" or bool(v.get("error")) for v in states)
+                    unresolved_views+=inventory.get("unresolved_views",0)
+                    unresolved_measures+=inventory.get("unresolved_measures",0)
+                    ready+=bool(n and complete==n and not inventory.get("unresolved_views",0))
+                    h=f"{complete}/{n}" if n is not None and not snapshot.get("error") else "—"
+                    cells.append(Text.assemble((f"F {summary['verified']}/{summary['total']}","#91d1e3"),
+                                               "  |  ",(f"H {h}","#79c7aa" if n and complete==n else "#dfbf86")))
+                matrix.add_row(code,*cells)
+            coverage=100*totals["verified"]/totals["total"] if totals["total"] else 0
+            self.query_one("#catalog_status",Static).update(Text(
+                f"GETSTRUCTURE | CUBES {available}/{len(QUERY_PROFILES)*len(CUBE_TYPES)} | FIELDS {totals['total']:,} | "
+                f"VERIFIED {totals['verified']:,} ({coverage:.2f}%) | MAPPED {totals['mapped']:,} | "
+                f"UNVERIFIED {totals['unverified']:,} | UNSUPPORTED {totals['unsupported']:,}\n"
+                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,} | F = Verified / Total; H = Complete / Total hierarchies"))
+            if snapshot.get("error"):
+                member_text="MEMBER INVENTORY / SUMMARY UNAVAILABLE | "+str(snapshot["error"])
+            else:
+                source="LOCAL" if snapshot.get("prep") else "MULTI-PREPARATION" if any(c.get("source_preparation") for c in snapshot.get("cubes",{}).values()) else "NOT PREPARED"
+                member_text=(f"MEMBERS {saved:,} / {expected:,} COUNTED | HIERARCHIES {done}/{hierarchies} | COUNTS {counted}/{hierarchies} | "
+                             f"PARTIAL {partial} | FAILED {failed} | READY CUBES {ready}/{available} | {source}\n"
+                             f"UNRESOLVED VIEWS {unresolved_views:,} | MEASURES {unresolved_measures:,}")
+            self.query_one("#member_status",Static).update(Text(member_text))
+            self.query_one("#cube_matrix",Static).update(matrix)
 
         def start_catalog_workflow(self,mode):
             if self.busy or self.active_run is not None or self.catalog_running or self.auth_check_running:
@@ -5849,6 +5850,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.query_one("#start", Button).disabled = False
                 self.query_one("#stop", Button).disabled = True
                 self.query_one("#force_stop", Button).disabled = True
+                self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
 
     # ========================================================
     # DEDICATED QUERY DESIGNER — same Textual framework, separate process.

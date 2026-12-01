@@ -166,7 +166,7 @@ class OICDatabase:
                               (pid, fingerprint, time.time()))
             return dict(self.conn.execute("SELECT * FROM oic_preparations WHERE id=?", (pid,)).fetchone())
 
-    def clone_inventory(self, source, fingerprint, summary=None):
+    def clone_inventory(self, source, fingerprint, summary=None, scope=None):
         """Copy only catalog/member inventory, leaving original extraction intact."""
         prep=uuid.uuid4().hex
         with self.transaction():
@@ -182,7 +182,11 @@ class OICDatabase:
                 ("oic_profiles","cube,profile,metadata_json"),
             ):
                 where=" AND profile LIKE 'DISCOVERY_METADATA:%'" if table=="oic_profiles" else ""
-                self.conn.execute(f"INSERT INTO {table}(prep,{columns}) SELECT ?,{columns} FROM {table} WHERE prep=?"+where,(prep,source))
+                args=[prep,source]
+                if scope is not None:
+                    where+=" AND cube IN ("+",".join("?" for _ in scope)+")"
+                    args.extend(scope)
+                self.conn.execute(f"INSERT INTO {table}(prep,{columns}) SELECT ?,{columns} FROM {table} WHERE prep=?"+where,args)
             return dict(self.conn.execute("SELECT * FROM oic_preparations WHERE id=?",(prep,)).fetchone())
 
     def get_preparation(self, prep):
@@ -623,20 +627,12 @@ class OICDatabase:
                 for r in replacements:
                     old_row = self.get_request(r["id"])
                     if old_row:
-                        if old_row["prep"] != prep or old_row["payload_hash"] != digest(r["payload"]) or old_row["status"] not in ("REPLACED","STANDBY"):
-                            raise RuntimeError("Request identity collision during replan")
-                        # A revived parent may have old standby descendants. They
-                        # remain inactive until the existing split policy needs them.
-                        self.conn.execute("""UPDATE oic_requests SET status='PENDING',
-                            scope_json=?,timeout=?,attempts=0,available_at=0,owner=NULL,
-                            lease=NULL,expires=NULL,error=NULL
-                            WHERE id=?""", (canonical(r["scope"]),r["timeout"],r["id"]))
-                    else:
-                        self.conn.execute("""INSERT INTO oic_requests
-                            (id,prep,job,cube,parent,scope_json,mdx,payload,payload_hash,timeout,potential_cells,status)
-                            VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING')""",
-                            (r["id"],prep,r["job"],r["cube"],r.get("parent"),canonical(r["scope"]),
-                             r["mdx"],r["payload"],digest(r["payload"]),r["timeout"],r["potential_cells"]))
+                        raise RuntimeError("Request identity collision during replan")
+                    self.conn.execute("""INSERT INTO oic_requests
+                        (id,prep,job,cube,parent,scope_json,mdx,payload,payload_hash,timeout,potential_cells,status)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING')""",
+                        (r["id"],prep,r["job"],r["cube"],r.get("parent"),canonical(r["scope"]),
+                         r["mdx"],r["payload"],digest(r["payload"]),r["timeout"],r["potential_cells"]))
             # Preserve a special timeout already granted by recovery.
             for row in self.conn.execute("""SELECT r.id,r.scope_json,r.timeout,j.scope_json
                 FROM oic_requests r JOIN oic_jobs j ON j.prep=r.prep AND j.id=r.job

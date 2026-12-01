@@ -338,6 +338,8 @@ def inventory_checkpoint(conn,prep,cube,hierarchy):
         return {"status":"PENDING","saved":0,"expected":None,"error":None}
     status,raw=row
     state=json.loads(raw)
+    # Discovery commits next_offset atomically with validated, unique member rows.
+    # Avoid recounting an ever-growing table after every online page.
     saved=state.get("next_offset",state.get("discovered_cardinality"))
     if saved is None:
         saved=conn.execute("SELECT count(*) FROM oic_members WHERE prep=? AND cube=? AND hierarchy=?",
@@ -416,32 +418,26 @@ def reuse_unchanged_inventories(db,prep,cube,profile,dimensions):
 
 
 def inventory_summary(conn,catalogs,prep=None):
-    """Checkpoint-only snapshot; no materialization of the member table."""
-    if prep is None and conn is not None:
-        row=matching_preparation(conn,catalogs)
-        if row:
-            prep=row["id"]
-        else:
-            # A managed job may be the only saved inventory after legacy adoption.
-            row=conn.execute("""SELECT id FROM oic_preparations WHERE catalog_hash=?
-                AND status IN ('READY','PREPARING') ORDER BY created_at DESC LIMIT 1""",
-                (inventory_fingerprint(catalogs),)).fetchone()
-            if row:
-                prep=row[0]
+    """One compatible snapshot per cube; explicit prep is for live discovery."""
+    sources=compatible_inventory(conn,catalogs,require_complete=False) if conn is not None and prep is None else {}
     cubes={}
-    eligible={}
     for cube,(profile,catalog,fields) in catalogs.items():
         dims,measures=classify_fields(fields)
         available=profile["availability"]=="AVAILABLE" and catalog.get("web_scope_ready",False)
-        eligible[cube]=set(dims) if available else set()
-        cubes[cube]={"available":available,"availability":profile["availability"],"total":len(eligible[cube]),"hierarchies":{},
+        source=prep if prep is not None else sources.get(cube,{}).get("prep")
+        checkpoints={}
+        if available and source and conn is not None:
+            if prep is None:
+                checkpoints=sources[cube]["hierarchies"]
+            else:
+                checkpoints={h:inventory_checkpoint(conn,source,cube,h) for h, in conn.execute(
+                    "SELECT hierarchy FROM oic_dimensions WHERE prep=? AND cube=?",(source,cube)) if h in dims}
+        cubes[cube]={"available":available,"availability":profile["availability"],"total":len(dims) if available else 0,
+                     "source_preparation":source,"hierarchies":checkpoints,
                      "unresolved_views":sum(f["type"]=="DIMENSION" and f.get("mdx") not in dims for f in fields),
                      "unresolved_measures":sum(f["type"]=="MEASURE" and f.get("mdx") not in measures for f in fields)}
-    if conn is not None and prep:
-        for cube,hierarchy in conn.execute("SELECT cube,hierarchy FROM oic_dimensions WHERE prep=?",(prep,)):
-            if hierarchy in eligible.get(cube,()):
-                cubes[cube]["hierarchies"][hierarchy]=inventory_checkpoint(conn,prep,cube,hierarchy)
-    return {"prep":prep,"cubes":cubes}
+    ids={c["source_preparation"] for c in cubes.values() if c["source_preparation"]}
+    return {"prep":prep or (next(iter(ids)) if len(ids)==1 else None),"cubes":cubes}
 
 
 def emit_inventory(db,prep,cube,hierarchy,emit):
@@ -604,7 +600,8 @@ def request_record(prep,job,cube,profile,scope,timeout,status="PENDING",parent=N
 def subtract_scope(scope,covered):
     # Exact disjoint rectangular subtraction without materializing cells.
     keys=("members","years","measures")
-    intersection={k:[v for v in scope[k] if v in set(covered[k])] for k in keys}
+    covered_sets={k:set(covered[k]) for k in keys}
+    intersection={k:[v for v in scope[k] if v in covered_sets[k]] for k in keys}
     if any(not intersection[k] for k in keys):
         return [scope]
     remainder=dict(scope)
@@ -789,7 +786,9 @@ def selected_cubes(catalogs,settings):
             if scope is not None:
                 raise ValueError(f"{cube}: cube unavailable")
             continue
-        if p["availability"]!="AVAILABLE" or not c.get("web_scope_ready") or not f:
+        if p["availability"]!="AVAILABLE":
+            raise ValueError(f"{cube}: AVAILABILITY UNKNOWN")
+        if not c.get("web_scope_ready") or not f:
             raise ValueError(f"{cube}: CATALOG REQUIRED")
         result[cube]=(p,c,f)
     if not result:
@@ -811,19 +810,36 @@ def saved_scope_matches(conn,prep,catalogs):
     return inventory_fingerprint(stored)==inventory_fingerprint(catalogs)
 
 
-def compatible_inventory(db,catalogs,selected):
-    for row in db.conn.execute("""SELECT * FROM oic_preparations
-        WHERE status IN ('READY','PREPARING') ORDER BY created_at DESC"""):
-        if not saved_scope_matches(db.conn,row["id"],selected):
-            continue
+def compatible_inventory(conn,catalogs,require_complete=True):
+    """Pick complete compatible cube snapshots, or best saved partial ones for display."""
+    candidates={cube:[] for cube,(p,c,f) in catalogs.items()
+                if p["availability"]=="AVAILABLE" and c.get("web_scope_ready") and f}
+    for row in conn.execute("""SELECT id,created_at FROM oic_preparations
+        WHERE status IN ('READY','PREPARING') ORDER BY created_at DESC""").fetchall():
         prep=row["id"]
-        if any(r[0] in selected for r in db.conn.execute("SELECT DISTINCT cube FROM oic_requests WHERE prep=? AND error LIKE 'SOURCE_VERSION_CHANGED%'",(prep,))):
-            continue
-        snapshot=inventory_summary(db.conn,selected,prep)
-        if all(len(c["hierarchies"])==c["total"] and all(h["status"] in ("COMPLETE","EMPTY")
-               for h in c["hierarchies"].values()) for c in snapshot["cubes"].values()):
-            return dict(row)
-    raise ValueError("Member inventory incomplete for selected cubes; REFRESH MEMBER")
+        conflicts={r[0] for r in conn.execute("SELECT DISTINCT cube FROM oic_requests WHERE prep=? AND error LIKE 'SOURCE_VERSION_CHANGED%'",(prep,))}
+        for cube in candidates:
+            if cube in conflicts or not saved_scope_matches(conn,prep,{cube:catalogs[cube]}):
+                continue
+            dims,_=classify_fields(catalogs[cube][2])
+            existing={r[0] for r in conn.execute("SELECT hierarchy FROM oic_dimensions WHERE prep=? AND cube=?",(prep,cube))}
+            checkpoints={h:inventory_checkpoint(conn,prep,cube,h) for h in dims if h in existing}
+            complete=sum(v["status"] in ("COMPLETE","EMPTY") and v["expected"]==v["saved"] for v in checkpoints.values())
+            ready=complete==len(dims)
+            if require_complete and not ready:
+                continue
+            candidates[cube].append({"prep":prep,"hierarchies":checkpoints,"ready":ready,
+                "score":(ready,complete,sum(v["saved"] for v in checkpoints.values()),row["created_at"])})
+    missing=[cube for cube,rows in candidates.items() if not rows]
+    if require_complete and (missing or len(candidates)!=len(catalogs)):
+        raise ValueError("Member inventory incomplete: "+", ".join(missing or list(catalogs))+"; REFRESH MEMBER")
+    # Prefer a common complete source when there is one; otherwise pick once per cube.
+    if candidates and all(candidates.values()):
+        common=set.intersection(*[{r["prep"] for r in rows if r["ready"]} for rows in candidates.values()])
+        if common:
+            pid=max(common,key=lambda p:next(r["score"][-1] for r in next(iter(candidates.values())) if r["prep"]==p))
+            return {cube:next(r for r in rows if r["prep"]==pid) for cube,rows in candidates.items()}
+    return {cube:max(rows,key=lambda r:r["score"]) for cube,rows in candidates.items() if rows}
 
 
 def dimension_scopes(profile, dimensions, measures, inventory, settings, start=0):
@@ -859,6 +875,29 @@ def page_scopes(scope):
                        total_years=len(years),total_members=len(members))
 
 
+def validate_request_partition(full,scopes):
+    """Validate disjoint ALL-measure pages without materializing cell products."""
+    keys=("members","years","measures")
+    axes={k:set(full[k]) for k in keys}
+    if any(not axes[k] or len(axes[k])!=len(full[k]) for k in keys):
+        raise RuntimeError("Invalid full dimension scope")
+    seen={y:set() for y in axes["years"]}
+    for part in scopes:
+        if any(part.get(k)!=full.get(k) for k in ("hierarchy","year_hierarchy")):
+            raise RuntimeError("Request hierarchy mismatch")
+        values={k:set(part[k]) for k in keys}
+        if any(not values[k] or len(values[k])!=len(part[k]) or not values[k]<=axes[k] for k in keys):
+            raise RuntimeError("Request scope is outside job or contains duplicate axis values")
+        if values["measures"]!=axes["measures"]:
+            raise RuntimeError("Non-ALL measure partition requires review")
+        for year in values["years"]:
+            if seen[year]&values["members"]:
+                raise RuntimeError("Overlapping request scopes")
+            seen[year].update(values["members"])
+    if any(members!=axes["members"] for members in seen.values()):
+        raise RuntimeError("Missing request scope")
+
+
 def replan_remaining_requests(db,prep,settings,output,emit=None):
     """Repage only unsaved coordinates. Successful and replayable rows are fixed."""
     import uuid
@@ -873,40 +912,62 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
         scope["worker_id"]=(scope["job_index"]-1)%settings["workers"]+1
         fixed=[]
         retiring=set()
+        final_scopes=[]
+        original_scopes=[]
         for row in db.conn.execute("""SELECT * FROM oic_requests WHERE prep=? AND job=?
             AND status NOT IN ('REPLACED','STANDBY','PROBE','PROBE_FAILED')""",(prep,job)):
             r=dict(row)
             if r["status"]=="RUNNING" or r["status"]=="NEEDS_REPREPARE":
                 raise RuntimeError("Stop or repair existing requests before replan")
+            part=json.loads(r["scope_json"])
+            if potential(part)!=r["potential_cells"]:
+                raise RuntimeError("Existing request cell count mismatch")
+            original_scopes.append(part)
             folder=output/"raw"/prep[:12]/r["id"][:24]
             legacy=output/"raw"/prep/cube/r["id"]
             has_raw=(bool(r["response_path"]) or
                      any(folder.glob(r["payload_hash"][:16]+".*.xml")) or
                      any(legacy.glob(r["payload_hash"]+".*.xml")))
-            if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw or r["timeout"]>old_timeout:
-                fixed.append(json.loads(r["scope_json"]))
+            if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw or r["timeout"]>old_timeout or (r["timeout"]>=120 and str(r["error"] or "").startswith("RESPONSE_TIMEOUT")):
+                fixed.append(part)
             else:
                 retiring.add(r["id"])
         # Pages partition the original job scope. Subtract the disjoint fixed
         # rectangles from each page, preserving the original hierarchy and axes.
+        validate_request_partition(scope,original_scopes)
+        final_scopes.extend(fixed)
+        by_year={}
+        for index,part in enumerate(fixed):
+            for year in part["years"]:
+                by_year.setdefault(year,[]).append(index)
         profile=db.profile(prep,cube)
+        pending=[]
         for page in page_scopes(scope):
             remaining=[page]
-            for covered in fixed:
+            relevant=sorted({i for year in page["years"] for i in by_year.get(year,[])})
+            for i in relevant:
+                covered=fixed[i]
                 remaining=[part for piece in remaining for part in subtract_scope(piece,covered)]
                 if not remaining:
                     break
-            for part in remaining:
-                record=request_record(prep,job,cube,profile,part,settings["timeout"])
-                existing=db.get_request(record["id"])
-                if existing and record["id"] in retiring:
-                    # Exact same pending scope: retain ID and attempts.
-                    retiring.remove(record["id"])
-                    continue
-                if existing:
-                    # Never revive a replaced parent with historical split children.
-                    record=request_record(prep,job,cube,profile,dict(part,replan_generation=generation),settings["timeout"])
-                replacements.append(record)
+            pending.extend(remaining)
+        member_positions={v:i for i,v in enumerate(scope["members"])}
+        year_positions={v:i for i,v in enumerate(scope["years"])}
+        for index,part in enumerate(pending,1):
+            part.update(request_index=index,request_total=len(pending),
+                member_offset=member_positions[part["members"][0]],year_offset=year_positions[part["years"][0]])
+            final_scopes.append(part)
+            record=request_record(prep,job,cube,profile,part,settings["timeout"])
+            existing=db.get_request(record["id"])
+            if existing and record["id"] in retiring:
+                # Exact same pending scope: retain ID and attempts.
+                retiring.remove(record["id"])
+                continue
+            if existing:
+                # Never revive a replaced parent with historical split children.
+                record=request_record(prep,job,cube,profile,dict(part,replan_generation=generation),settings["timeout"])
+            replacements.append(record)
+        validate_request_partition(scope,final_scopes)
         retire.extend(sorted(retiring))
     return replacements,retire
 
@@ -919,19 +980,30 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
     current=db.get_preparation(prep_id) if prep_id else None
     if prep_id and not current:
         raise ValueError("Saved preparation does not exist")
+    visited=set()
+    while current and current["status"]=="STALE":
+        if current["id"] in visited:
+            raise ValueError("Invalid preparation recovery chain")
+        visited.add(current["id"])
+        successors=[dict(r) for r in db.conn.execute("""SELECT * FROM oic_preparations
+            WHERE json_extract(summary_json,'$.supersedes')=?""",(current["id"],))]
+        if len(successors)!=1:
+            raise ValueError("Stale preparation requires explicit recovery")
+        current=successors[0]
     if not current:
         rows=db.conn.execute("""SELECT * FROM oic_preparations WHERE status IN ('READY','PREPARING')
             AND json_extract(summary_json,'$.job_id')=? ORDER BY created_at DESC""",(job_id,)).fetchall()
         if len(rows)>1:
             raise ValueError("Ambiguous job preparation; explicit ID required")
         current=dict(rows[0]) if rows else None
+    supersede=None
     if current:
         summary=json.loads(current["summary_json"])
-        if not saved_scope_matches(db.conn,current["id"],selected) or summary.get("job_id") not in (None,job_id):
+        if summary.get("job_id") not in (None,job_id):
             raise ValueError("Job preparation does not match current catalog")
         old=normalize_settings(summary.get("plan_settings"))
-        old_scope=old.get("scope") or [k for k,(p,_,_) in catalogs.items() if p["availability"]=="AVAILABLE"]
-        if set(old_scope)!=set(selected):
+        old_scope=old.get("scope") or [r[0] for r in db.conn.execute("SELECT DISTINCT cube FROM oic_jobs WHERE prep=?",(current["id"],))]
+        if current["status"]=="READY" and (set(old_scope)!=set(selected) or not saved_scope_matches(db.conn,current["id"],selected)):
             raise ValueError("Prepared job scope cannot change; create a new job")
         if current["status"]=="READY":
             if summary.get("plan_policy")!=PLAN_POLICY or summary.get("planner_version")!=PLANNER_VERSION:
@@ -944,19 +1016,38 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
             summary=db.apply_plan_settings(prep,settings,replacements=replacements,retire=retire,job_id=job_id)
             emit_event(emit,"summary",summary=summary)
             return True
-        if current["status"]!="PREPARING" or old!=settings:
-            raise ValueError("Interrupted preparation has different settings; restore its configuration")
-        prep=current["id"]
-    else:
-        source=compatible_inventory(db,catalogs,selected)
+        if current["status"]!="PREPARING":
+            raise ValueError("Saved preparation is not editable")
+        if old!=settings or not saved_scope_matches(db.conn,current["id"],selected):
+            supersede=current["id"]
+            raw=output/"raw"
+            if any(p.is_dir() and any(p.rglob("*.xml")) for p in (raw/supersede[:12],raw/supersede)):
+                raise ValueError("Interrupted plan has raw responses; restore its settings")
+            current=None
+    if not current:
+        sources=compatible_inventory(db.conn,selected)
         initial={"preparation":None,"job_id":job_id,"scope":"WEB_ONLY",
                  "planner_version":PLANNER_VERSION,"plan_policy":PLAN_POLICY,"plan_settings":settings}
-        current=db.clone_inventory(source["id"],fingerprint,summary=initial,scope=list(selected))
-        prep=current["id"]
+        if supersede:
+            initial["supersedes"]=supersede
+        current=db.clone_inventory({k:v["prep"] for k,v in sources.items()},fingerprint,
+                                   summary=initial,scope=list(selected),supersede=supersede)
+    prep=current["id"]
+    emit_event(emit,"preparation_created",job_id=job_id,preparation_id=prep)
     jobs=[]
     cube_summary={}
+    stored_jobs={(r["cube"],r["hierarchy"]):(r["id"],json.loads(r["scope_json"])) for r in db.conn.execute(
+        "SELECT * FROM oic_jobs WHERE prep=?",(prep,))}
+    stored_count=db.conn.execute("SELECT count(*) FROM oic_jobs WHERE prep=?",(prep,)).fetchone()[0]
+    if stored_count!=len(stored_jobs):
+        raise RuntimeError("Duplicate interrupted dimension jobs; review preparation")
+    next_index=max((v[1]["job_index"] for v in stored_jobs.values()),default=0)
+    new_jobs=[]
+    unresolved=0
     for cube,(profile,catalog,fields) in selected.items():
+        emit_event(emit,"phase",phase="LOCAL_PLAN",cube=cube,detail="Reading saved member inventory")
         dimensions,measures=classify_fields(fields)
+        unresolved+=sum(f.get("mdx") not in (dimensions if f["type"]=="DIMENSION" else measures) for f in fields)
         profile=dict(profile,year=resolve_year_hierarchy(profile,dimensions))
         inventory={h:db.inventory(prep,cube,h) for h in dimensions}
         if any(v is None for v in inventory.values()):
@@ -966,19 +1057,41 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
         # Persist the resolved year hierarchy on the cloned profile.
         db.conn.execute("UPDATE oic_cubes SET profile_json=? WHERE prep=? AND cube=?",
                         (canonical(profile),prep,cube))
-        for scope in dimension_scopes(profile,dimensions,measures,inventory,settings,len(jobs)):
-            job=digest([prep,cube,scope["hierarchy"],scope])
-            db.save_job(prep,job,cube,scope["hierarchy"],scope)
+        for scope in dimension_scopes(profile,dimensions,measures,inventory,settings):
+            key=(cube,scope["hierarchy"])
+            saved=stored_jobs.pop(key,None)
+            if saved:
+                job,original=saved
+                if any(set(original[k])!=set(scope[k]) for k in ("members","years","measures")) or original["year_hierarchy"]!=scope["year_hierarchy"]:
+                    raise RuntimeError("Interrupted dimension scope changed")
+                scope=original
+            else:
+                next_index+=1
+                scope.update(job_index=next_index,worker_id=(next_index-1)%settings["workers"]+1)
+                job=digest([prep,cube,scope["hierarchy"],scope])
+                new_jobs.append((job,cube,scope))
             jobs.append((job,cube,profile,scope))
+    if stored_jobs:
+        raise RuntimeError("Interrupted plan contains unexpected dimension jobs")
+    with db.transaction():
+        for job,cube,scope in new_jobs:
+            db.save_job(prep,job,cube,scope["hierarchy"],scope)
+    jobs.sort(key=lambda item:item[3]["job_index"])
     summary={"preparation":prep,"job_id":job_id,"scope":"WEB_ONLY","planner_version":PLANNER_VERSION,
              "plan_policy":PLAN_POLICY,"plan_settings":settings,"inventory_ready":True,
              "jobs":len(jobs),"cube_details":cube_summary,"available_cubes":len(selected),
              "catalog_fields":sum(len(v[2]) for v in selected.values()),
-             "discovered_members":sum(v["members"] for v in cube_summary.values()),"errors":[]}
+             "discovered_members":sum(v["members"] for v in cube_summary.values()),"errors":[],
+             "unresolved_fields":unresolved}
+    previous=json.loads(current["summary_json"] or "{}")
+    if previous.get("supersedes"):
+        summary["supersedes"]=previous["supersedes"]
     db.finalize_preparation(prep,"PREPARING",summary)
     for i,(job,cube,profile,scope) in enumerate(jobs,1):
         emit_event(emit,"plan_job",cube=cube,index=i,total=len(jobs),detail=scope["hierarchy"] or "YEAR ONLY")
         generate_request_plan(db,prep,job,cube,profile,scope,emit=emit)
+        validate_request_partition(scope,[json.loads(r[0]) for r in db.conn.execute(
+            "SELECT scope_json FROM oic_requests WHERE prep=? AND job=? AND status NOT IN ('REPLACED','STANDBY','PROBE','PROBE_FAILED')",(prep,job))])
         emit_event(emit,"plan_done")
     summary.update(requests=db.progress(prep),coverage=db.coverage(prep),recommended_concurrency=settings["workers"])
     if summary["coverage"]["planned"]!=sum(potential(scope) for _,_,_,scope in jobs):
@@ -1229,17 +1342,10 @@ def prepare_all(db,transport,probe,output,log,emit=None,catalogs=None,mode="all"
             errors.append(f"{cube}: no validated years or native measures")
             emit_event(emit,"cube",cube=cube,status="INCOMPLETE")
             continue
-        for h in [""]+[h for h in dimensions if h!=profile["year"]]:
-            members=[m["unique_name"] for m in inventory.get(h,[])] if h else [""]
-            if not members:
-                continue
-            if mode!="members":
-                index=len(jobs)+1
-                scope={"hierarchy":h,"year_hierarchy":profile["year"],"members":members,
-                       "years":years,"measures":sorted(measures),"measure_group":"ALL","plan_policy":PLAN_POLICY,
-                       "job_index":index,"worker_id":(index-1)%settings["workers"]+1,**settings}
-                job=digest([prep,cube,h,scope])
-                db.save_job(prep,job,cube,h,scope)
+        if mode!="members":
+            for scope in dimension_scopes(profile,dimensions,measures,inventory,settings,len(jobs)):
+                job=digest([prep,cube,scope["hierarchy"],scope])
+                db.save_job(prep,job,cube,scope["hierarchy"],scope)
                 jobs.append((job,cube,profile,scope))
         emit_event(emit,"cube",cube=cube,status="INVENTORY READY" if len(inventory)==len(dimensions) else "INCOMPLETE")
     summary={"preparation":prep,"scope":"WEB_ONLY","planner_version":PLANNER_VERSION,"catalog_fields":total_fields,"discovered_members":total_members,

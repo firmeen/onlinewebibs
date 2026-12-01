@@ -2317,11 +2317,17 @@ def read_applied_jobs(path=JOB_LIST_PATH):
     if not isinstance(data,dict) or data.get("storage_version")!=1 or not isinstance(data.get("jobs"),list):
         raise ValueError("Invalid applied_jobs.json")
     seen=set()
+    preparations=set()
     for job in data["jobs"]:
         jid=job["job_id"]
         if not re.fullmatch(r"J[0-9]{3,}",jid) or jid in seen:
             raise ValueError("Invalid or duplicate job ID")
         seen.add(jid)
+        prep=job.get("preparation_id")
+        if prep and prep in preparations:
+            raise ValueError("Duplicate preparation reference")
+        if prep:
+            preparations.add(prep)
         job["config"]=normalize_settings(job["config"])
         if job["status"] not in ("PENDING","READY") or (job["status"]=="READY" and not job.get("preparation_id")):
             raise ValueError(f"{jid}: invalid job status")
@@ -2354,43 +2360,63 @@ def next_job_id(data):
 
 def legacy_plan_candidates(catalogs,jobs):
     import sqlite3
-    from oic_all_dim_prepare import normalize_settings,inventory_fingerprint
+    from types import SimpleNamespace
+    from oic_all_dim_prepare import normalize_settings
+    from oic_all_dim import execution_plan_matches
     path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
     if not path.is_file():
         return []
     conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    conn.row_factory=sqlite3.Row
     try:
         used={j.get("preparation_id") for j in jobs}
         result=[]
-        for pid,raw in conn.execute("""SELECT id,summary_json FROM oic_preparations WHERE status='READY'
-            AND catalog_hash=? AND json_extract(summary_json,'$.job_id') IS NULL
-            AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
-            AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)
-            ORDER BY created_at DESC""",(inventory_fingerprint(catalogs),)):
-            if pid in used:
+        for row in conn.execute("SELECT * FROM oic_preparations WHERE status='READY' ORDER BY created_at DESC"):
+            pid=row["id"]
+            if pid in used or not execution_plan_matches(SimpleNamespace(conn=conn),row,catalogs):
                 continue
-            config=normalize_settings(json.loads(raw)["plan_settings"])
+            summary=json.loads(row["summary_json"])
+            config=normalize_settings(summary["plan_settings"])
             config["scope"]=[k for k in catalogs if conn.execute(
                 "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(pid,k)).fetchone()]
-            result.append((pid,config))
+            result.append((pid,config,summary.get("job_id")))
         return result
     finally:
         conn.close()
 
 
-def adopt_job_reference(data,prep,config):
+def adopt_job_reference(data,prep,config,original_id=None):
     if any(j.get("preparation_id")==prep or job_config_identity(j["config"])==job_config_identity(config)
            for j in data["jobs"]):
         raise ValueError("Plan or configuration already exists in job list")
     now=datetime.now(timezone.utc).isoformat()
-    jid=next_job_id(data)
+    if original_id:
+        if not re.fullmatch(r"J[0-9]{3,}",original_id) or any(j["job_id"]==original_id for j in data["jobs"]):
+            raise ValueError("Original job ID conflicts with an existing job")
+        jid=original_id
+        data["next_job_sequence"]=max(data["next_job_sequence"],int(jid[1:])+1)
+    else:
+        jid=next_job_id(data)
     data["jobs"].append(dict(job_id=jid,config=config,status="READY",preparation_id=prep,
         created_at=now,updated_at=now,error=None))
     return jid
 
 
+def job_has_failed(prep):
+    import sqlite3
+    path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+    if not prep or not path.is_file():
+        return False
+    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    try:
+        return bool(conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND status='FAILED' LIMIT 1",(prep,)).fetchone())
+    finally:
+        conn.close()
+
+
 def job_statuses(jobs):
     import sqlite3
+    from oic_all_dim import process_alive
     path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
     if not path.is_file():
         return {}
@@ -2401,20 +2427,27 @@ def job_statuses(jobs):
             prep=job.get("preparation_id")
             if not prep:
                 continue
-            row=conn.execute("SELECT status FROM oic_preparations WHERE id=?",(prep,)).fetchone()
+            row=conn.execute("SELECT status,summary_json FROM oic_preparations WHERE id=?",(prep,)).fetchone()
             if not row or row[0]!="READY":
                 result[job["job_id"]]="PLAN REQUIRED"
                 continue
             counts=dict(conn.execute("SELECT status,count(*) FROM oic_requests WHERE prep=? GROUP BY status",(prep,)))
-            run=conn.execute("SELECT state FROM oic_runs WHERE prep=? ORDER BY created_at DESC LIMIT 1",(prep,)).fetchone()
+            run=conn.execute("SELECT state,supervisor_pid,supervisor_created,auth_json FROM oic_runs WHERE prep=? ORDER BY created_at DESC LIMIT 1",(prep,)).fetchone()
             if run and run[0] in ("RUNNING","STARTING","STOPPING"):
-                state=run[0]
+                state=run[0] if process_alive(run[1],run[2]) else "RECOVERY REQUIRED"
+                auth=json.loads(run[3] or "{}").get("state")
+                if state=="RUNNING" and auth not in (None,"IDLE"):
+                    state=auth
             elif any(counts.get(k) for k in ("PENDING","RETRY","RUNNING")):
                 state="STOPPED" if run else "READY"
             elif any(counts.get(k) for k in ("FAILED","NEEDS_REPREPARE")):
                 state="PARTIAL"
             else:
-                state="COMPLETED"
+                done=counts.get("COMMITTED",0)+counts.get("EMPTY",0)
+                export=json.loads(row[1] or "{}").get("excel_export",{})
+                root=path.parent/"excel"/prep[:12]
+                files=list(root.glob("*.xlsx"))
+                state="COMPLETED" if done and export.get("status")=="SAVED" and export.get("requests")==done and export.get("total_requests")==done and export.get("files",0)>0 and len(files)==export["files"] else "EXPORT REQUIRED" if done else "PLAN INCOMPLETE"
             result[job["job_id"]]=state
         return result
     finally:
@@ -2468,7 +2501,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         TITLE="OIC Job Designer"
         CSS="""
         Screen { background: #111c25; }
-        #job_workspace { padding: 1 2; height: 1fr; }
+        #job_workspace { padding: 1 2; height: 1fr; overflow-y: auto; }
         .job_row { height: 3; }
         .job_row Label, .job_row Checkbox, .job_row Input { width: 1fr; }
         .job_row Button { width: 1fr; min-width: 8; }
@@ -2517,14 +2550,14 @@ def launch_terminal_ui(args, return_app: bool = False):
                         for kind in ("FY","UY","AY"):
                             cube=f"{code}/{kind}"
                             p,c,f=self.catalogs[cube]
-                            label=kind if cube in self.available and c.get("web_scope_ready") and f else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED"
+                            label=kind if cube in self.available and c.get("web_scope_ready") and f else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED" if cube in self.available else "UNKNOWN"
                             yield Checkbox(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available)
                 yield Static("",id="job_designer_summary")
                 yield Static("",id="job_designer_error")
                 if self.legacy:
                     with Horizontal(classes="job_row"):
                         yield Select([(f"{pid[:12]} | W:{c['workers']} X:{c['members_per_request']} | {len(c['scope'])} cubes",pid)
-                                      for pid,c in self.legacy],prompt="Existing preparation",id="jc_legacy")
+                                      for pid,c,_ in self.legacy],prompt="Existing preparation",id="jc_legacy")
                         yield Button("ADOPT PLAN",id="jc_adopt")
                 with Horizontal(classes="job_row"):
                     yield Button("RESET",id="jc_reset")
@@ -2534,6 +2567,9 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         def on_mount(self):
             self.set_scope(self.initial.get("scope") or self.available)
+            missing=set(self.initial.get("scope") or ())-set(self.available)
+            if missing:
+                self.query_one("#job_designer_error",Static).update("Saved scope unavailable: "+", ".join(sorted(missing)))
 
         def cube_widget(self,cube):
             return self.query_one("#jc_cube_"+cube.replace("/","_"),Checkbox)
@@ -2545,17 +2581,21 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.syncing=True
             try:
                 for cube in self.available:
-                    self.cube_widget(cube).value=cube in scope
+                    widget=self.cube_widget(cube)
+                    with widget.prevent(Checkbox.Changed):
+                        widget.value=cube in scope
                 for code in ("AH","FI","MR","MI","MV"):
                     keys=[k for k in self.available if k.startswith(code+"/")]
                     widget=self.query_one("#jc_row_"+code,Checkbox)
                     widget.disabled=not keys
-                    widget.value=bool(keys) and all(k in scope for k in keys)
+                    with widget.prevent(Checkbox.Changed):
+                        widget.value=bool(keys) and all(k in scope for k in keys)
                 for kind in ("FY","UY","AY"):
                     keys=[k for k in self.available if k.endswith("/"+kind)]
                     widget=self.query_one("#jc_col_"+kind,Checkbox)
                     widget.disabled=not keys
-                    widget.value=bool(keys) and all(k in scope for k in keys)
+                    with widget.prevent(Checkbox.Changed):
+                        widget.value=bool(keys) and all(k in scope for k in keys)
             finally:
                 self.syncing=False
             self.update_summary()
@@ -2606,20 +2646,21 @@ def launch_terminal_ui(args, return_app: bool = False):
                     old=next((j for j in data["jobs"] if j["job_id"]==self.edit_id),None)
                     if self.edit_id and (not old or old!=self.original):
                         raise ValueError("Job changed; reopen designer")
-                    if old and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]):
+                    if old and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]) and old["status"]=="READY":
                         raise ValueError("Prepared job scope cannot change; create a new job")
                     if any(j["job_id"]!=self.edit_id and job_config_identity(j["config"])==job_config_identity(config) for j in data["jobs"]):
                         raise ValueError("Duplicate job configuration")
                     overlap=[j["job_id"] for j in data["jobs"] if j["job_id"]!=self.edit_id
                              and set(j["config"].get("scope") or self.available)&set(config["scope"])]
-                    if overlap and getattr(self,"overlap_confirmation",None)!=job_config_identity(config):
-                        self.overlap_confirmation=job_config_identity(config)
+                    confirmation=(data["revision"],job_config_identity(config))
+                    if overlap and (not old or old["config"]!=config) and getattr(self,"overlap_confirmation",None)!=confirmation:
+                        self.overlap_confirmation=confirmation
                         self.query_one("#job_designer_error",Static).update(
                             "Scope overlaps "+", ".join(overlap)+". New J is independent and may collect duplicate data. Press APPLY again to confirm.")
                         return
                     now=datetime.now(timezone.utc).isoformat()
                     if old:
-                        if old["config"]==config:
+                        if old["config"]==config and not job_has_failed(old.get("preparation_id")):
                             self.exit()
                             return
                         old.update(config=config,status="PENDING",updated_at=now,error=None)
@@ -2637,10 +2678,10 @@ def launch_terminal_ui(args, return_app: bool = False):
                 pid=self.query_one("#jc_legacy",Select).value
                 with supervisor_lock(),applied_list_write_lock(self.path):
                     data=read_applied_jobs(self.path)
-                    candidates=dict(legacy_plan_candidates(self.catalogs,data["jobs"]))
+                    candidates={pid:(config,jid) for pid,config,jid in legacy_plan_candidates(self.catalogs,data["jobs"])}
                     if pid not in candidates:
                         raise ValueError("Select an available saved preparation")
-                    adopt_job_reference(data,pid,candidates[pid])
+                    adopt_job_reference(data,pid,*candidates[pid])
                     save_applied_jobs(self.path,data)
                 self.exit()
             except Exception as exc:
@@ -2679,313 +2720,72 @@ def launch_terminal_ui(args, return_app: bool = False):
         ]
 
         CSS = """
-        Screen {
-            background: #0d141b;
-            color: #dce5e9;
-        }
-
-        Header {
-            background: #17232e;
-            color: #dce5e9;
-        }
-
-        Footer {
-            background: #17232e;
-            color: #9fb0ba;
-        }
-
-        #workspace {
-            height: 1fr;
-            padding: 0 2 1 2;
-            overflow-y: auto;
-        }
-
-        #brand {
-            height: 3;
-            margin-top: 1;
-            padding: 0 2;
-            background: #17232e;
-            border-left: thick #ac9b79;
-            color: #e9e7df;
-            content-align: left middle;
-            text-style: bold;
-        }
-
-        /* AUTHENTICATION STATUS */
-
-        #auth_row {
-            height: 8;
-            margin-top: 1;
-        }
-
-        .auth_panel {
-            width: 1fr;
-            margin-right: 1;
-            padding: 0 2;
-            background: #16232e;
-            border: solid #304352;
-        }
-
-        .auth_heading {
-            height: 1;
-            color: #c9b996;
-            text-style: bold;
-        }
-
-        .auth_content {
-            height: 1fr;
-            color: #d5e1e6;
-        }
-
-        /* CREDENTIALS */
-
-        #credentials {
-            height: 6;
-            margin-top: 1;
-        }
-
-        .credential_group {
-            width: 1fr;
-            margin-right: 1;
-        }
-
-        .input_label {
-            height: 1;
-            padding-left: 1;
-            color: #96a8b4;
-            text-style: bold;
-        }
-
-        .input_hint {
-            height: 1;
-            padding-left: 1;
-            color: #8599a5;
-        }
-
-        Input {
-            height: 3;
-            background: #16232e;
-            color: #e5ebed;
-            border: tall #304352;
-        }
-
-        Input:focus {
-            border: tall #ac9b79;
-        }
-
-        .credential_editor {
-            height: 3;
-        }
-
-        .credential_editor Input {
-            width: 1fr;
-        }
-
-        .credential_editor Button {
-            min-width: 7;
-            width: 9;
-            height: 3;
-        }
-
-        /* ACTIONS */
-
-        #toolbar {
-            height: 4;
-            margin-top: 1;
-            align: left middle;
-            overflow-x: auto;
-        }
-
-        #toolbar Button {
-            height: 3;
-            margin-right: 1;
-            text-style: bold;
-        }
-
-        Button {
-            background: #2c4c5d;
-            color: #e6ebed;
-        }
-
-        Button:hover {
-            background: #375c6c;
-        }
-
-        Button:focus {
-            background: #416778;
-            color: #ffffff;
-        }
-
-        Button:disabled {
-            opacity: 0.45;
-        }
-
-        #check {
-            background: #365569;
-        }
-
-        #start {
-            background: #23685f;
-        }
-
-        #stop {
-            background: #633d40;
-        }
-
-        /* CONFIGURATION */
-
-        #config_row {
-            height: 5;
-            margin-top: 1;
-        }
-
-        #output_group {
-            width: 1fr;
-            margin-right: 2;
-        }
-
-        #category_group {
-            width: 2fr;
-        }
-
-        #categories {
-            height: 3;
-            align: left middle;
-        }
-
-        #categories Checkbox {
-            width: 1fr;
-            margin-right: 1;
-            color: #dce6e9;
-        }
-
-        /* SUMMARY */
-
-        #summary {
-            height: 3;
-            margin-top: 1;
-            padding: 0 2;
-            background: #17232e;
-            border: solid #293c49;
-            color: #d7e0e4;
-            content-align: left middle;
-        }
-
-        /* DATA CATALOG */
-
-        #catalog_panel {
-            height: 1fr;
-            min-height: 9;
-            margin-top: 1;
-            background: #111c25;
-            border: solid #293c49;
-        }
-
-        #catalog_title {
-            height: 2;
-            padding: 0 1;
-            background: #17232e;
-            color: #c9b996;
-            content-align: left middle;
-            text-style: bold;
-        }
-
-        #table {
-            height: 1fr;
-            background: #111c25;
-        }
-
-        DataTable > .datatable--header {
-            background: #20303d;
-            color: #e4edf1;
-            text-style: bold;
-        }
-
-        DataTable > .datatable--cursor {
-            background: #345265;
-            color: #ffffff;
-        }
-
-        DataTable > .datatable--odd-row {
-            background: #15232e;
-        }
-
-        /* PROGRESS */
-
-        #progress_panel {
-            height: 4;
-            margin-top: 1;
-            padding: 0 1;
-            border: solid #293c49;
-            background: #101a22;
-        }
-
-        #status {
-            height: 1;
-            color: #c7d3da;
-        }
-
-        #progress {
-            height: 2;
-        }
-
-        /* LOG */
-
-        #activity_panel {
-            height: 8;
-            margin-top: 1;
-            border: solid #293c49;
-            background: #101a22;
-        }
-
-        #activity_title {
-            height: 1;
-            padding-left: 1;
-            background: #17232e;
-            color: #c9b996;
-            text-style: bold;
-        }
-
-        #activity {
-            height: 1fr;
-            padding: 0 1;
-            background: #101a22;
-        }
-
-        #categories, #catalog_panel { display: none; }
+        Screen { background: #0d141b; color: #dce5e9; }
+        Header, Footer { background: #17232e; color: #dce5e9; }
+        #workspace { height: 1fr; padding: 0 1; overflow-y: auto; }
+        #brand_row { height: 3; margin-top: 1; background: #17232e; }
+        #brand { width: 1fr; height: 3; padding: 0 1; border-left: thick #ac9b79;
+                 content-align: left middle; text-style: bold; color: #e9e7df; }
+        Button { height: 3; background: #2c4c5d; color: #e6ebed; min-width: 8; }
+        Button:hover { background: #375c6c; }
+        Button:focus { background: #416778; color: #ffffff; }
+        Button:disabled { opacity: 0.45; }
+        #brand_row Button { width: auto; margin-left: 1; }
+        #auth_row { height: 8; margin-top: 1; }
+        .auth_panel { width: 1fr; height: 1fr; padding: 0 1;
+                      background: #16232e; border: solid #304352; }
+        #auth_row .auth_panel { margin-right: 1; }
+        #auth_row #auth_action { margin-right: 0; }
+        .auth_heading, .section_title { height: 1; color: #c9b996; text-style: bold; }
+        .auth_content { height: auto; color: #d5e1e6; }
+        #auto_auth { width: 1fr; }
+        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1;
+                          border: solid #304352; background: #16232e; }
+        #auth_details { height: auto; color: #aebdc6; }
+        #credentials { height: 5; }
+        .credential_group { width: 1fr; margin-right: 1; }
+        .input_label { height: 1; color: #96a8b4; text-style: bold; }
+        .input_hint { height: auto; color: #8599a5; }
+        Input { height: 3; background: #16232e; color: #e5ebed; border: tall #304352; }
+        Input:focus { border: tall #ac9b79; }
+        .credential_editor { height: 3; }
+        .credential_editor Input { width: 1fr; }
+        .credential_editor Button { width: 8; min-width: 7; }
+        #config_row { height: 4; }
+        #output_group, #category_group { width: 1fr; }
+        #output_group { margin-right: 1; }
         #cube_select { width: 1fr; }
-        #applied_panel {
-            height: 15;
-            min-height: 9;
-            margin-top: 1;
-            border: solid #304352;
-            background: #16232e;
-            padding: 0 1;
-        }
-        #applied_title { height: 1; color: #c9b996; text-style: bold; }
-        #applied_query_list { height: 1fr; overflow-y: auto; }
-        #applied_actions { height: 3; }
-        #applied_actions Button, #pending_actions Button { min-width: 8; margin-right: 1; width: 1fr; }
-        #job_lists { height: 15; min-height: 9; }
-        #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #304352; padding: 0 1; }
-        #pending_job_title { height: 1; color: #c9b996; text-style: bold; }
-        #pending_job_list { height: 1fr; overflow-y: auto; }
-        #pending_actions { height: 3; }
-        #selected_query_summary { height: 2; padding: 0 1; color: #9fb0ba; }
-        #inventory_row { height: auto; margin-top: 1; }
-        #catalog_status, #member_status { width: 1fr; height: auto; min-height: 3; padding: 0 2;
-                           border: solid #293c49; color: #9fb0ba; }
-        #member_status { margin-left: 1; }
-        #activity_panel { height: 1fr; min-height: 8; }
-        #designer_area { height: 1fr; min-height: 12; }
-        #field_panel { width: 1fr; padding: 0 1; }
-        #axis_panel { width: 1fr; padding: 0 1; }
-        #field_table { height: 1fr; }
-        .designer_title { height: 1; color: #c9b996; text-style: bold; }
-        .axis_bar { height: 3; }
-        .axis_bar Button { margin-right: 1; }
-        #values_list { height: 3; overflow-y: auto; }
-        #preview_text { height: 5; overflow-y: auto; color: #b9c9d2; }
+        #categories, #catalog_panel, #summary { display: none; }
+        .actions { height: 3; }
+        .actions Button { width: 1fr; margin-right: 1; }
+        .section { height: auto; margin-top: 1; padding: 0 1 1;
+                   border: solid #304352; background: #101a22; }
+        #catalog_status, #member_status { height: auto; color: #aebdc6; }
+        #cube_matrix { height: auto; color: #dce5e9; }
+        #job_header { height: 3; align: left middle; }
+        #job_header .section_title { width: 1fr; }
+        #job_header Button { width: auto; margin-left: 1; }
+        #job_lists { height: 11; min-height: 9; }
+        #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #304352;
+                                        background: #16232e; padding: 0 1; }
+        #applied_panel { margin-right: 1; }
+        #applied_title, #pending_job_title { height: 1; color: #c9b996; text-style: bold; }
+        #applied_query_list, #pending_job_list { height: 1fr; overflow-y: auto; }
+        #selected_query_summary { width: 1fr; height: auto; color: #9fb0ba; }
+        #selection_actions { height: 3; align: left middle; margin-top: 1; }
+        #selection_actions Button { width: 9; margin-left: 1; }
+        #run_queries, #start { background: #23685f; }
+        #stop, #force_stop { background: #633d40; }
+        #force_stop { display: none; }
+        #progress_panel { height: auto; min-height: 8; }
+        #status { height: auto; min-height: 1; color: #c7d3da; }
+        #collection_metrics { height: auto; min-height: 1; color: #91d1e3; }
+        #progress { height: 2; }
+        #monitor_actions { height: 3; align: right middle; }
+        #monitor_actions Button { width: 14; margin-left: 1; }
+        #activity_panel { height: 1fr; min-height: 6; margin-top: 1; border: solid #293c49; background: #101a22; }
+        #activity_title { height: 1; padding-left: 1; background: #17232e; color: #c9b996; text-style: bold; }
+        #activity { height: 1fr; padding: 0 1; background: #101a22; }
         """
 
         # ====================================================
@@ -3014,6 +2814,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.job_revision = None
             self.job_states = {}
             self.active_job_id = None
+            self.active_selection_id = None
             self.selection_revision = None
             self.batch_process = None
             self.query_states = {}
@@ -3060,251 +2861,108 @@ def launch_terminal_ui(args, return_app: bool = False):
         # ====================================================
 
         def compose(self) -> ComposeResult:
-            yield Header(
-                show_clock=True
-            )
-
+            yield Header(show_clock=True)
             with Vertical(id="workspace"):
-
-                yield Static(
-                    "OIC  /  XMLA COLLECTOR"
-                    "                                  "
-                    "INSURANCE INTELLIGENCE WORKSPACE",
-                    id="brand",
-                )
-
-                # AUTH STATUS
-
+                with Horizontal(id="brand_row"):
+                    yield Static("OIC / XMLA COLLECTOR  |  INSURANCE INTELLIGENCE WORKSPACE",id="brand")
+                    yield Button("SETTINGS",id="settings")
+                    yield Button("OUTPUT",id="open")
                 with Horizontal(id="auth_row"):
+                    with Vertical(classes="auth_panel"):
+                        yield Static("01 / BEARER JWT",classes="auth_heading")
+                        yield Static("Loading...",id="jwt_status",classes="auth_content")
+                    with Vertical(classes="auth_panel"):
+                        yield Static("COOKIE SESSION",classes="auth_heading")
+                        yield Static("Loading...",id="cookie_status",classes="auth_content")
+                    with Vertical(id="auth_action",classes="auth_panel"):
+                        yield Static("AUTHENTICATION",classes="auth_heading")
+                        yield Static("IDLE",id="auth_runtime",classes="auth_content")
+                        yield Button("AUTO AUTH",id="auto_auth")
 
-                    with Vertical(
-                        classes="auth_panel"
-                    ):
-                        yield Static(
-                            "BEARER JWT  /  LIVE INSPECTOR",
-                            classes="auth_heading",
-                        )
+                # Original inputs remain mounted for the authentication/config callbacks.
+                with Vertical(id="settings_panel"):
+                    yield Static("SETTINGS / CREDENTIALS & ADVANCED OPERATIONS",classes="section_title")
+                    yield Static("",id="auth_details",markup=False)
+                    with Horizontal(id="credentials"):
+                        for name,label in (("token","OIC_BEARER_TOKEN"),("cookie","OIC_COOKIE")):
+                            with Vertical(classes="credential_group"):
+                                yield Label(label,classes="input_label")
+                                with Horizontal(classes="credential_editor"):
+                                    yield CredentialInput(placeholder="Paste "+label,password=True,id=name)
+                                    yield Button("SHOW",id="show_"+name)
+                                    yield Button("CLEAR",id="clear_"+name)
+                    with Horizontal(id="config_row"):
+                        with Vertical(id="output_group"):
+                            yield Label("CUSTOM QUERY OUTPUT DIRECTORY",classes="input_label")
+                            yield Input(value="output",id="output")
+                        with Vertical(id="category_group"):
+                            yield Label("LEGACY INSURANCE CATEGORY",classes="input_label")
+                            yield Select([(code+" — "+p["name"],code) for code,p in PROFILES.items()],
+                                         value="MV",allow_blank=False,id="cube_select")
+                            with Horizontal(id="categories"):
+                                for code in PROFILES:
+                                    yield Checkbox(code,value=code in args.codes,id=f"code_{code}")
+                    with Horizontal(classes="actions"):
+                        yield Button("RELOAD .ENV",id="reload")
+                        yield Button("SAVE .ENV",id="save")
+                        yield Button("QUERY OUTPUT",id="open_query_output")
+                        yield Button("REFRESH ALL",id="load_all")
+                    yield Static("REFRESH ALL: Catalog → Verify Fields → Members",classes="input_hint")
 
-                        yield Static(
-                            "Loading...",
-                            id="jwt_status",
-                            classes="auth_content",
-                        )
-
-                    with Vertical(
-                        classes="auth_panel"
-                    ):
-                        yield Static(
-                            "COOKIE SESSION  /  LIVE VALIDATION",
-                            classes="auth_heading",
-                        )
-
-                        yield Static(
-                            "Loading...",
-                            id="cookie_status",
-                            classes="auth_content",
-                        )
-
-                # CREDENTIAL EDITOR
-
-                with Horizontal(id="credentials"):
-
-                    with Vertical(
-                        classes="credential_group"
-                    ):
-                        yield Label(
-                            "OIC_BEARER_TOKEN",
-                            classes="input_label",
-                        )
-
-                        with Horizontal(classes="credential_editor"):
-                            yield CredentialInput(placeholder="Paste JWT here...",password=True,id="token")
-                            yield Button("SHOW",id="show_token")
-                            yield Button("CLEAR",id="clear_token")
-
-                        yield Static(
-                            "JWT status updates immediately.",
-                            classes="input_hint",
-                        )
-
-                    with Vertical(
-                        classes="credential_group"
-                    ):
-                        yield Label(
-                            "OIC_COOKIE",
-                            classes="input_label",
-                        )
-
-                        with Horizontal(classes="credential_editor"):
-                            yield CredentialInput(placeholder="Paste complete Cookie header...",password=True,id="cookie")
-                            yield Button("SHOW",id="show_cookie")
-                            yield Button("CLEAR",id="clear_cookie")
-
-                        yield Static(
-                            "Cookie changes trigger GenToken validation.",
-                            classes="input_hint",
-                        )
-
-                # ACTIONS
-
-                with Horizontal(id="toolbar"):
-
-                    yield Button(
-                        "RELOAD .ENV",
-                        id="reload",
-                    )
-
-                    yield Button(
-                        "SAVE .ENV",
-                        id="save",
-                    )
-
-                    yield Button("AUTO AUTH", id="auto_auth")
-                    yield Button("QUERY DESIGNER", id="open_designer")
-                    yield Button("JOB DESIGNER", id="open_job_designer")
-                    yield Button("LOAD ALL", id="load_all")
-                    yield Button("REFRESH CATALOG", id="refresh_all_catalogs")
-                    yield Button("CHECK VERIFIED", id="export_verified_catalog")
-                    yield Button("REFRESH MEMBER", id="prepare_all_dimensions")
-                    yield Button("EXPORT CATALOG", id="export_catalog")
-                    yield Button("JOB PLAN", id="job_plan")
-                    yield Button("RUN QUERIES", id="run_queries")
-                    yield Button(
-                        "START COLLECTION",
-                        id="start",
-                    )
-
-                    yield Button("STOP", id="stop")
-                    yield Button("FORCE STOP", id="force_stop")
-
-                    yield Button(
-                        "OPEN OUTPUT",
-                        id="open",
-                    )
-                    yield Button("RESUME", id="resume_run")
-
-                # OUTPUT + CATEGORIES
-
-                with Horizontal(id="config_row"):
-
-                    with Vertical(
-                        id="output_group"
-                    ):
-                        yield Label(
-                            "OUTPUT DIRECTORY",
-                            classes="input_label",
-                        )
-
-                        yield Input(
-                            value="output",
-                            id="output",
-                        )
-
-                    with Vertical(
-                        id="category_group"
-                    ):
-                        yield Label(
-                            "INSURANCE CATEGORIES",
-                            classes="input_label",
-                        )
-                        yield Select(
-                            [(code + " — " + p["name"], code) for code, p in PROFILES.items()],
-                            value="MV", allow_blank=False, id="cube_select",
-                        )
-
-                        with Horizontal(
-                            id="categories"
-                        ):
-                            for code in PROFILES:
-                                yield Checkbox(
-                                    code,
-                                    value=(
-                                        code in args.codes
-                                    ),
-                                    id=f"code_{code}",
-                                )
-
-                # SUMMARY
-
-                yield Static(
-                    "AVAILABLE  5"
-                    "       SUCCESS  0"
-                    "       FAILED  0"
-                    "       RECORDS  0",
-                    id="summary",
-                )
-
-                # CATALOG
-
+                # Retain legacy callback targets without allocating visible space.
+                yield Static("",id="summary")
                 with Vertical(id="catalog_panel"):
+                    yield Static("INSURANCE DATA CATALOG",id="catalog_title")
+                    yield DataTable(id="table",cursor_type="row",zebra_stripes=True)
 
-                    yield Static(
-                        "INSURANCE DATA CATALOG",
-                        id="catalog_title",
-                    )
+                with Vertical(classes="section",id="data_panel"):
+                    yield Static("02 / CATALOG & MEMBER INVENTORY",classes="section_title")
+                    yield Static("FIELD CATALOG / Local caches",id="catalog_status")
+                    yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
+                    yield Static("",id="cube_matrix")
+                    with Horizontal(classes="actions"):
+                        yield Button("REFRESH CATALOG",id="refresh_all_catalogs")
+                        yield Button("VERIFY FIELDS",id="export_verified_catalog")
+                        yield Button("REFRESH MEMBERS",id="prepare_all_dimensions")
+                        yield Button("EXPORT CATALOG",id="export_catalog")
 
-                    yield DataTable(
-                        id="table",
-                        cursor_type="row",
-                        zebra_stripes=True,
-                    )
+                with Vertical(classes="section",id="job_panel"):
+                    with Horizontal(id="job_header"):
+                        yield Static("03 / JOB MANAGEMENT",classes="section_title")
+                        yield Button("+ QUERY",id="open_designer")
+                        yield Button("+ JOB",id="open_job_designer")
+                    with Horizontal(id="job_lists"):
+                        with Vertical(id="applied_panel"):
+                            yield Static("APPLIED — 0 QUERIES / 0 JOBS",id="applied_title")
+                            yield OptionList(id="applied_query_list",compact=True,markup=False)
+                            with Horizontal(classes="actions"):
+                                yield Button("RUN Q",id="run_queries")
+                                yield Button("RUN J",id="start")
+                                yield Button("RESUME",id="resume_run")
+                        with Vertical(id="pending_panel"):
+                            yield Static("PENDING JOBS — 0",id="pending_job_title")
+                            yield OptionList(id="pending_job_list",compact=True,markup=False)
+                            with Horizontal(classes="actions"):
+                                yield Button("JOB PLAN",id="job_plan")
+                    with Horizontal(id="selection_actions"):
+                        yield Static("SELECTED: NONE",id="selected_query_summary")
+                        yield Button("EDIT",id="edit_selected")
+                        yield Button("REMOVE",id="remove_selected")
+                        yield Button("UP",id="move_selected_up")
+                        yield Button("DOWN",id="move_selected_down")
 
-                # Field editing is delegated to a separate Textual window.
-                with Horizontal(id="job_lists"):
-                    with Vertical(id="applied_panel"):
-                        yield Static("APPLIED — 0 QUERIES / 0 JOBS", id="applied_title")
-                        yield OptionList(id="applied_query_list", compact=True, markup=False)
-                        with Horizontal(id="applied_actions"):
-                            yield Button("EDIT J", id="edit_applied_job")
-                            yield Button("REMOVE", id="remove_applied")
-                            yield Button("UP", id="move_applied_up")
-                            yield Button("DOWN", id="move_applied_down")
-                        yield Static("Ready Q and J plans",id="selected_query_summary")
-                    with Vertical(id="pending_panel"):
-                        yield Static("PENDING JOBS — 0",id="pending_job_title")
-                        yield OptionList(id="pending_job_list",compact=True,markup=False)
-                        with Horizontal(id="pending_actions"):
-                            yield Button("EDIT",id="edit_pending_job")
-                            yield Button("REMOVE",id="remove_pending_job")
-                            yield Button("UP",id="move_pending_job_up")
-                            yield Button("DOWN",id="move_pending_job_down")
-                with Horizontal(id="inventory_row"):
-                    yield Static("FIELD CATALOG / Local caches", id="catalog_status")
-                    yield Static("MEMBER INVENTORY / NOT PREPARED", id="member_status")
-
-                # PROGRESS
-
-                with Vertical(id="progress_panel"):
-
-                    yield Static(
-                        "READY / Waiting for user action",
-                        id="status",
-                    )
-
-                    yield ProgressBar(
-                        total=5,
-                        show_eta=False,
-                        show_percentage=True,
-                        id="progress",
-                    )
-
-                # ACTIVITY LOG
+                with Vertical(id="progress_panel",classes="section"):
+                    yield Static("04 / OPERATION & COLLECTION MONITOR",classes="section_title")
+                    yield Static("READY / Waiting for user action",id="status",markup=False)
+                    yield Static("WORKER SLOTS — | SPEED — | ETA —",id="collection_metrics",markup=False)
+                    yield ProgressBar(total=100,show_eta=False,show_percentage=True,id="progress")
+                    with Horizontal(id="monitor_actions"):
+                        yield Button("STOP",id="stop")
+                        yield Button("FORCE STOP",id="force_stop")
 
                 with Vertical(id="activity_panel"):
-
-                    yield Static(
-                        "ACTIVITY LOG",
-                        id="activity_title",
-                    )
-
-                    yield RichLog(
-                        id="activity",
-                        markup=True,
-                        highlight=False,
-                        wrap=True,
-                        auto_scroll=True,
-                    )
-
+                    yield Static("05 / ACTIVITY LOG",id="activity_title")
+                    yield RichLog(id="activity",markup=True,highlight=False,wrap=True,auto_scroll=True)
             yield Footer()
 
         # ====================================================
@@ -3369,6 +3027,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.adopt_legacy_plan()
             self.poll_applied_selection()
             self.reconnect_active_batch()
+            self.refresh_selection_actions()
 
             self.info(
                 "Terminal UI initialized.",
@@ -3532,7 +3191,9 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one(
                 "#jwt_status",
                 Static,
-            ).update(jwt_content)
+            ).update(Text.assemble((jwt_status,f"bold {jwt_color}"),"  |  "+str(details["remaining"]),
+                                   "\nExpires: "+str(details["expires"]),
+                                   f"\nRefreshes: {auth.get('refresh_count',0)}"))
 
             cookie_colors = {
                 "VALID": "#79c7aa",
@@ -3592,7 +3253,15 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one(
                 "#cookie_status",
                 Static,
-            ).update(cookie_content)
+            ).update(Text.assemble((self.cookie_state,f"bold {cookie_color}"),
+                                    "\nLast check: "+str(self.cookie_checked_at),
+                                    f"\nRe-logins: {auth.get('relogin_count',0)}"))
+            self.query_one("#auth_runtime",Static).update(Text(
+                f"{self.auth_operation} | AUTO ENABLED\nAttempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)}"+
+                (f" | Retry {max(0,int(auth['next_retry_at']-time.time()))}s" if auth.get("next_retry_at") else "")))
+            self.query_one("#auth_details",Static).update(
+                Text.assemble(("JWT DETAILS\n","bold #c9b996"),jwt_content,
+                              ("\nCOOKIE DETAILS\n","bold #c9b996"),cookie_content))
 
         # ====================================================
         # CONFIGURATION LOAD
@@ -3691,6 +3360,8 @@ def launch_terminal_ui(args, return_app: bool = False):
         # ====================================================
 
         def action_auto_auth(self):
+            if getattr(self,"offline_operation",None):
+                return
             from oic_all_dim import AUTH_RETRY_PATH,auth_status
             if self.busy or self.active_run is not None:
                 if not self.stop_event.is_set() and auth_status().get("state") in ("WAITING_AUTH","AUTH_RETRY_WAIT"):
@@ -3749,7 +3420,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 if event and event!=getattr(self,"last_auth_event",None):
                     self.last_auth_event=event
                     self.info("AUTH | "+status.get("state","IDLE"))
-            self.query_one("#auto_auth",Button).disabled=(self.auth_check_running or
+            self.query_one("#auto_auth",Button).disabled=(bool(getattr(self,"offline_operation",None)) or self.auth_check_running or
                 (active and (self.stop_event.is_set() or status.get("state") not in ("WAITING_AUTH","AUTH_RETRY_WAIT"))))
             self.refresh_auth_cards()
 
@@ -4099,13 +3770,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     "error",
                 )
 
-                self.query_one(
-                    "#status",
-                    Static,
-                ).update(
-                    "AUTHENTICATION REQUIRED / "
-                    "Edit Cookie and retry"
-                )
+                # Keep session failures in the auth cards and log, not the operation monitor.
 
                 # A confirmed expired session can use the existing browser login once.
                 if isinstance(error,OICSessionExpired) and not getattr(self,"auto_start_attempted",False):
@@ -4179,7 +3844,13 @@ def launch_terminal_ui(args, return_app: bool = False):
         ) -> None:
             button_id = event.button.id
 
-            if button_id == "reload":
+            if button_id == "settings":
+                self.toggle_settings()
+
+            elif button_id == "open_query_output":
+                self.action_open_output(query=True)
+
+            elif button_id == "reload":
                 self.action_reload_config()
 
             elif button_id == "save":
@@ -4217,12 +3888,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.action_stop_collection()
             elif button_id == "force_stop":
                 self.force_stop_collection()
-            elif button_id == "remove_applied":
-                self.manage_applied("remove")
-            elif button_id == "move_applied_up":
-                self.manage_applied("up")
-            elif button_id == "move_applied_down":
-                self.manage_applied("down")
+            elif button_id in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
+                self.manage_selected_item({"edit_selected":"edit","remove_selected":"remove",
+                    "move_selected_up":"up","move_selected_down":"down"}[button_id])
 
             elif button_id == "open":
                 self.action_open_output()
@@ -4233,13 +3901,6 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.open_job_designer()
             elif button_id == "export_catalog":
                 self.action_export_catalog()
-            elif button_id == "edit_applied_job":
-                self.manage_applied("edit")
-            elif button_id in ("edit_pending_job","remove_pending_job","move_pending_job_up","move_pending_job_down"):
-                selected=self.query_one("#pending_job_list",OptionList).highlighted_option
-                if selected:
-                    action={"edit_pending_job":"edit","remove_pending_job":"remove","move_pending_job_up":"up","move_pending_job_down":"down"}[button_id]
-                    self.manage_job(selected.id,action)
             elif button_id == "open_designer":
                 self.open_query_designer()
             elif button_id == "prepare_all_dimensions":
@@ -4269,7 +3930,10 @@ def launch_terminal_ui(args, return_app: bool = False):
             if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
                 return
             try:
-                jobs=[j for j in read_applied_jobs()["jobs"] if j["status"]=="READY" and (jid is None or j["job_id"]==jid)]
+                entries=read_applied_jobs()["jobs"]
+                jobs=[j for j in entries if j["status"]=="READY" and (jid is None or j["job_id"]==jid)]
+                if jid is None and any(j["status"]=="PENDING" for j in entries):
+                    self.info("Pending jobs are excluded until JOB PLAN is complete.","warning")
                 if not jobs:
                     self.info("No ready jobs; APPLY and JOB PLAN first.","warning")
                     return
@@ -4283,25 +3947,30 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one("#status",Static).update("COLLECTING / Starting workers")
             self.query_one("#progress",ProgressBar).update(total=100,progress=0)
             self.all_collection_snapshot=None
+            self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
             self.all_collection_worker(jobs,self.catalog_snapshot)
 
         @work(thread=True,group="all-collection",exclusive=True)
         def all_collection_worker(self,jobs,catalogs):
-            result=1
+            outcomes=[]
             error=None
+            jid=None
             try:
-                from oic_all_dim import supervisor_lock, OICDatabase, DB_PATH, recover_old_runs, run_extraction
+                from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_extraction
+                from oic_all_dim_prepare import normalize_settings
                 with supervisor_lock():
                     db=OICDatabase(DB_PATH)
                     try:
                         db.initialize_schema()
                         recover_old_runs(db)
-                        for job in jobs:
+                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                        if any(latest.get(job["job_id"])!=job for job in jobs):
+                            raise RuntimeError("Job queue changed; start again")
+                        for index,job in enumerate(jobs,1):
                             if self.stop_event.is_set():
                                 break
                             jid=job["job_id"]
                             prep=job["preparation_id"]
-                            from oic_all_dim_prepare import normalize_settings
                             saved=db.get_preparation(prep)
                             if not saved or saved["status"]!="READY":
                                 raise RuntimeError(f"{jid}: JOB PLAN REQUIRED")
@@ -4311,25 +3980,25 @@ def launch_terminal_ui(args, return_app: bool = False):
                                     "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
                             if stored!=job["config"]:
                                 raise RuntimeError(f"{jid}: configuration differs from saved plan; JOB PLAN REQUIRED")
-                            self.call_from_thread(self.job_operation_started,jid,"START COLLECTION")
-                            coverage=db.coverage(prep)
-                            if coverage["planned"]>0 and coverage["covered"]==coverage["planned"] and db.all_work_finished(prep):
-                                saved=db.get_preparation(prep)
-                                export=json.loads(saved["summary_json"]).get("excel_export",{})
-                                if export.get("status")=="SAVED":
-                                    result=0
-                                    continue
+                            self.call_from_thread(self.job_operation_started,jid,f"START COLLECTION {index}/{len(jobs)}")
                             result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
                                 on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
-                            if result or self.stop_event.is_set() or db.active_runs():
+                            active=bool(db.active_runs())
+                            summary=json.loads(db.get_preparation(prep)["summary_json"])
+                            export=summary.get("excel_export",{})
+                            state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() else "PARTIAL" if result else "COMPLETED"
+                            outcomes.append((jid,state,export.get("status","-")))
+                            jid=None
+                            if state!="COMPLETED":
                                 break
                     finally:
                         db.close()
             except Exception as exc:
-                result=1
                 error=str(exc)
+                if jid:
+                    outcomes.append((jid,"ERROR","-"))
             finally:
-                self.call_from_thread(self.all_collection_finished,result,error)
+                self.call_from_thread(self.all_collection_finished,outcomes,len(jobs),error)
 
         def all_collection_progress(self,snapshot):
             if not snapshot:
@@ -4346,6 +4015,12 @@ def launch_terminal_ui(args, return_app: bool = False):
             export=t.get("excel_export",{})
             if export.get("status")=="EXPORTING":
                 state="EXPORTING"
+            elapsed=max(0,time.time()-run["created_at"])
+            speed=t.get("run_cells",0)/elapsed if elapsed>0 else 0
+            remaining=max(0,t["planned"]-t["covered"])
+            eta=(f"{int(remaining/speed)//3600}h {int(remaining/speed)%3600//60:02d}m") if speed>0 and remaining and state=="RUNNING" else "—"
+            self.query_one("#collection_metrics",Static).update(
+                f"WORKER SLOTS {t['running']}/{run['workers']} | RUN AVG {speed:,.1f} cells/s | ETA (run avg) {eta}")
             self.query_one("#status",Static).update(
                 f"{self.active_job_id or '-'} / COLLECTION / {state} / Jobs {t['jobs_done']}/{t['jobs']} / "
                 f"Cells {t['covered']:,}/{t['planned']:,} / "
@@ -4353,30 +4028,22 @@ def launch_terminal_ui(args, return_app: bool = False):
                 + ("Excel deferred" if export.get("status")=="DEFERRED" else
                    f"Excel {export.get('status','-')} / {export.get('rows',0):,} rows / {export.get('files',0)} files"))
 
-        def all_collection_finished(self,result,error):
+        def all_collection_finished(self,outcomes,total,error):
             self.active_job_id=None
             self.set_busy(False)
+            self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
             self.poll_jobs(force=True)
             self.watch_env_file()
             self.reload_member_summary()
-            status="STOPPED" if self.stop_event.is_set() else "COMPLETED" if result==0 else "INCOMPLETE"
-            snapshot=getattr(self,"all_collection_snapshot",None)
-            if snapshot:
-                t=snapshot["totals"]
-                status=snapshot["run"]["state"] if snapshot["run"]["state"]!="RUNNING" else status
-                detail=f" / Jobs {t['jobs_done']}/{t['jobs']} / Cells {t['covered']:,}/{t['planned']:,} / Failed {t['failed']}"
-                export=t.get("excel_export",{})
-                if export:
-                    detail+=f" / Excel {export.get('status','-')} / {export.get('rows',0):,} rows / {export.get('files',0)} files"
-                    if export.get("error"):
-                        detail+=" / "+export["error"]
-            else:
-                detail=""
-                if result==0:
-                    self.query_one("#progress",ProgressBar).update(total=1,progress=1)
-            self.query_one("#status",Static).update("COLLECTION "+status+detail)
-            self.info("COLLECTION "+status+detail+(" / "+error if error else ""),
-                      "error" if error else "info")
+            completed=sum(state=="COMPLETED" for _,state,_ in outcomes)
+            status="ERROR" if error else "STOPPED" if self.stop_event.is_set() else "COMPLETED" if completed==total else "INCOMPLETE"
+            detail=f"COLLECTION {status} / {completed}/{total} completed / {total-len(outcomes)} not started"
+            for jid,state,export in outcomes:
+                self.info(f"{jid} / {state} / Excel {export}","success" if state=="COMPLETED" else "warning")
+            if completed==total:
+                self.query_one("#progress",ProgressBar).update(total=1,progress=1)
+            self.query_one("#status",Static).update(detail)
+            self.info(detail+(" / "+error if error else ""),"error" if error else "info")
 
         def action_stop_collection(self) -> None:
             if self.active_run is not None:
@@ -4419,8 +4086,8 @@ def launch_terminal_ui(args, return_app: bool = False):
         # OPEN OUTPUT DIRECTORY
         # ====================================================
 
-        def action_open_output(self) -> None:
-            output_dir = BASE_DIR / "output" / "oic_all_dim" / "excel"
+        def action_open_output(self,query=False) -> None:
+            output_dir = resolve_output_path(self.output_value()).resolve() if query else BASE_DIR / "output"
 
             try:
                 output_dir.mkdir(
@@ -4464,6 +4131,11 @@ def launch_terminal_ui(args, return_app: bool = False):
             busy: bool,
         ) -> None:
             self.busy = busy
+            if busy:
+                self.mask_credentials()
+            self.query_one("#force_stop",Button).display=self.active_run is not None
+            self.query_one("#force_stop",Button).disabled=self.active_run is None
+            self.query_one("#cube_select",Select).disabled=busy
 
             for button_id in (
                 "reload",
@@ -4476,14 +4148,12 @@ def launch_terminal_ui(args, return_app: bool = False):
                 "show_token",
                 "show_cookie",
                 "start",
-                "open",
                 "prepare_all_dimensions",
                 "refresh_all_catalogs",
                 "export_verified_catalog",
                 "open_designer",
-                "open_job_designer", "export_catalog", "edit_applied_job", "remove_applied",
-                "move_applied_up", "move_applied_down", "edit_pending_job", "remove_pending_job",
-                "move_pending_job_up", "move_pending_job_down",
+                "open_job_designer", "export_catalog", "edit_selected", "remove_selected",
+                "move_selected_up", "move_selected_down",
                 "auto_auth",
                 "resume_run",
             ):
@@ -4511,7 +4181,8 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one(
                 "#stop",
                 Button,
-            ).disabled = not busy
+            ).disabled = not busy and self.active_run is None
+            self.refresh_selection_actions()
 
         # ====================================================
         # DATA TABLE
@@ -5081,7 +4752,8 @@ def launch_terminal_ui(args, return_app: bool = False):
             if JOB_LIST_PATH.exists():
                 return
             try:
-                with applied_list_write_lock(JOB_LIST_PATH):
+                from oic_all_dim import supervisor_lock
+                with supervisor_lock(), applied_list_write_lock(JOB_LIST_PATH):
                     if JOB_LIST_PATH.exists():
                         return
                     data=read_applied_jobs()
@@ -5090,8 +4762,8 @@ def launch_terminal_ui(args, return_app: bool = False):
                         if candidates:
                             self.info("Multiple legacy plans found; open JOB DESIGNER and ADOPT PLAN.","warning")
                         return
-                    prep,settings=candidates[0]
-                    jid=adopt_job_reference(data,prep,settings)
+                    prep,settings,original_id=candidates[0]
+                    jid=adopt_job_reference(data,prep,settings,original_id)
                     save_applied_jobs(JOB_LIST_PATH,data)
                 self.info(f"Existing plan adopted as {jid} | {prep[:12]} | original checkpoints retained","success")
             except Exception as exc:
@@ -5100,13 +4772,19 @@ def launch_terminal_ui(args, return_app: bool = False):
         def poll_jobs(self,force=False):
             try:
                 data=read_applied_jobs()
-                if not force and data["revision"]==self.job_revision:
+                changed=data["revision"]!=self.job_revision
+                now=time.monotonic()
+                if not force and not changed and now-getattr(self,"_job_status_poll",0)<4:
                     return
+                states=job_statuses(data["jobs"])
+                refresh=force or changed or states!=self.job_states
                 self.applied_jobs=data["jobs"]
+                self.job_states=states
                 self.job_revision=data["revision"]
-                self.job_states=job_statuses(self.applied_jobs)
-                self.update_query_summary()
-                self.update_pending_job_summary()
+                self._job_status_poll=now
+                if refresh:
+                    self.update_query_summary()
+                    self.update_pending_job_summary()
                 self._job_last_error=None
             except Exception as exc:
                 message=str(exc)
@@ -5114,18 +4792,88 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.info(f"Job list: {message}","warning")
                 self._job_last_error=message
 
+        def mask_credentials(self):
+            for name in ("token","cookie"):
+                self.query_one("#"+name,Input).password=True
+                self.query_one("#show_"+name,Button).label="SHOW"
+
+        def toggle_settings(self):
+            panel=self.query_one("#settings_panel",Vertical)
+            panel.display=not panel.display
+            self.query_one("#settings",Button).label="CLOSE SETTINGS" if panel.display else "SETTINGS"
+            if not panel.display:
+                self.mask_credentials()
+            else:
+                self.refresh_auth_cards()
+
+        def selected_entry(self):
+            jid=self.active_selection_id
+            if not jid:
+                return None
+            for job in self.applied_jobs:
+                if job["job_id"]==jid:
+                    return jid,job["status"]=="READY"
+            if any(q["query_id"]==jid for q in self.applied_queries):
+                return jid,True
+            return None
+
+        def refresh_selection_actions(self):
+            entry=self.selected_entry()
+            self.query_one("#selected_query_summary",Static).update(
+                f"SELECTED: {entry[0]} / {'APPLIED' if entry[1] else 'PENDING'}" if entry else "SELECTED: NONE")
+            locked=self.busy or self.catalog_running or self.active_run is not None
+            for name in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
+                self.query_one("#"+name,Button).disabled=locked or not entry or (name=="edit_selected" and not entry[0].startswith("J"))
+            self.query_one("#resume_run",Button).disabled=locked or not entry or not entry[1]
+            self.query_one("#run_queries",Button).disabled=locked or not self.applied_queries
+            self.query_one("#start",Button).disabled=locked or not any(j["status"]=="READY" for j in self.applied_jobs)
+            self.query_one("#job_plan",Button).disabled=locked or not any(j["status"]=="PENDING" for j in self.applied_jobs)
+            if not entry:
+                self.active_selection_id=None
+
+        def choose_job_item(self,listing,option):
+            if not option or not option.id:
+                return
+            self.active_selection_id=option.id
+            other_id="pending_job_list" if listing.id=="applied_query_list" else "applied_query_list"
+            other=self.query_one("#"+other_id,OptionList)
+            with other.prevent(OptionList.OptionHighlighted):
+                other.highlighted=None
+            self.refresh_selection_actions()
+
+        def on_option_list_option_highlighted(self,event:OptionList.OptionHighlighted):
+            if event.option_list.id in ("applied_query_list","pending_job_list") and event.option_list.has_focus:
+                self.choose_job_item(event.option_list,event.option)
+
+        def on_option_list_option_selected(self,event:OptionList.OptionSelected):
+            if event.option_list.id in ("applied_query_list","pending_job_list"):
+                self.choose_job_item(event.option_list,event.option)
+
+        def manage_selected_item(self,action):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            entry=self.selected_entry()
+            if not entry:
+                self.info("Select a Q or J first.","warning")
+                return
+            jid,_=entry
+            if jid.startswith("J"):
+                self.manage_job(jid,action)
+            else:
+                self.manage_applied(action,jid)
+
         def update_pending_job_summary(self):
             from textual.widgets.option_list import Option
             listing=self.query_one("#pending_job_list",OptionList)
-            previous=listing.highlighted_option
-            focused=previous.id if previous else None
             items=[j for j in self.applied_jobs if j["status"]=="PENDING"]
-            listing.clear_options()
-            for j in items:
-                listing.add_option(Option(self.job_label(j),id=j["job_id"]))
             ids=[j["job_id"] for j in items]
-            if ids:
-                listing.highlighted=ids.index(focused) if focused in ids else 0
+            with listing.prevent(OptionList.OptionHighlighted):
+                listing.clear_options()
+                for j in items:
+                    listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+                if ids:
+                    listing.highlighted=ids.index(self.active_selection_id) if self.active_selection_id in ids else None
+            self.refresh_selection_actions()
             self.query_one("#pending_job_title",Static).update(f"PENDING JOBS — {len(items)} JOB")
 
         def manage_job(self,jid,action):
@@ -5181,69 +4929,86 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.cancel_auth_timer()
             self.stop_event.clear()
             self.prepare_running=True
+            self.offline_operation="JOB PLAN"
             self.set_busy(True)
             self.prepare_pending_jobs_worker(pending,self.catalog_snapshot)
 
         @work(thread=True,group="prepare-jobs",exclusive=True)
         def prepare_pending_jobs_worker(self,pending,catalogs):
-            from oic_all_dim import prepare_from_collector
+            from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_prepare
             errors=[]
             completed=0
+            stopped=False
             try:
-                for job in pending:
-                    if self.stop_event.is_set():
-                        break
-                    jid=job["job_id"]
-                    self.call_from_thread(self.job_operation_started,jid,"PREPARING")
-                    summary={}
-                    def progress(event,**data):
-                        if event=="summary":
-                            summary.update(data["summary"])
-                        self.call_from_thread(self.prepare_progress,event,data)
-                    error=None
-                    prep=None
+                with supervisor_lock():
+                    db=OICDatabase(DB_PATH)
                     try:
-                        result=prepare_from_collector(catalogs,None,progress,self.stop_event,mode="plan",
-                            settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
-                        prep=summary.get("preparation") if result==0 else None
-                        if not prep:
-                            error="Plan incomplete or stopped"
-                    except Exception as exc:
-                        error=str(exc)
-                    with applied_list_write_lock(JOB_LIST_PATH):
-                        data=read_applied_jobs()
-                        item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
-                        if item!=job:
-                            raise RuntimeError(f"{jid} changed during preparation; saved plan retained")
-                        if prep:
-                            item.update(preparation_id=prep,status="READY",error=None)
-                            completed+=1
-                        else:
-                            item["error"]=error
-                            errors.append(f"{jid}: {error}")
-                        save_applied_jobs(JOB_LIST_PATH,data)
-                    self.call_from_thread(self.poll_jobs,True)
-                    if self.stop_event.is_set():
-                        break
+                        db.initialize_schema()
+                        recover_old_runs(db)
+                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                        if any(latest.get(job["job_id"])!=job for job in pending):
+                            raise RuntimeError("Pending job queue changed; start JOB PLAN again")
+                        for job in pending:
+                            if self.stop_event.is_set():
+                                stopped=True
+                                break
+                            jid=job["job_id"]
+                            self.call_from_thread(self.job_operation_started,jid,"PREPARING")
+                            summary={}
+                            def persist(**changes):
+                                with applied_list_write_lock(JOB_LIST_PATH):
+                                    data=read_applied_jobs()
+                                    item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
+                                    if not item or item["config"]!=job["config"] or item["status"]!="PENDING":
+                                        raise RuntimeError(f"{jid} changed during preparation")
+                                    item.update(changes)
+                                    item["updated_at"]=datetime.now(timezone.utc).isoformat()
+                                    save_applied_jobs(JOB_LIST_PATH,data)
+                            def progress(event,**data):
+                                if event=="preparation_created":
+                                    persist(preparation_id=data["preparation_id"],error=None)
+                                elif event=="summary":
+                                    summary.update(data["summary"])
+                                self.call_from_thread(self.prepare_progress,event,data)
+                            try:
+                                result=run_prepare(db,catalogs=catalogs,on_progress=progress,stop_event=self.stop_event,
+                                    mode="plan",settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
+                                if result==130:
+                                    stopped=True
+                                    break
+                                prep=summary.get("preparation")
+                                saved=db.get_preparation(prep) if prep else None
+                                if result==0 and saved and saved["status"]=="READY":
+                                    persist(preparation_id=prep,status="READY",error=None)
+                                    completed+=1
+                                else:
+                                    raise ValueError("Plan incomplete")
+                            except ValueError as exc:
+                                persist(error=str(exc))
+                                errors.append(f"{jid}: {exc}")
+                            self.call_from_thread(self.poll_jobs,True)
+                    finally:
+                        db.close()
             except Exception as exc:
                 errors.append(str(exc))
             finally:
-                self.call_from_thread(self.pending_jobs_finished,completed,errors)
+                self.call_from_thread(self.pending_jobs_finished,completed,errors,stopped or self.stop_event.is_set(),len(pending))
 
         def job_operation_started(self,jid,state):
             self.active_job_id=jid
-            if state=="START COLLECTION":
+            if state.startswith("START COLLECTION"):
                 self.all_collection_snapshot=None
             self.query_one("#status",Static).update(f"{jid} / {state}")
             self.update_pending_job_summary()
 
-        def pending_jobs_finished(self,completed,errors):
+        def pending_jobs_finished(self,completed,errors,stopped=False,total=0):
             self.active_job_id=None
             self.prepare_running=False
+            self.offline_operation=None
             self.set_busy(False)
             self.poll_jobs(force=True)
             self.reload_member_summary()
-            self.query_one("#status",Static).update(f"JOB PLAN / {completed} READY / {len(errors)} ERRORS")
+            self.query_one("#status",Static).update(f"JOB PLAN / {'STOPPED' if stopped else 'INCOMPLETE' if errors else 'READY'} / {completed}/{total} READY / {len(errors)} ERRORS")
             for error in errors:
                 self.info(error,"warning")
 
@@ -5255,6 +5020,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 return
             self.cancel_auth_timer()
             self.stop_event.clear()
+            self.offline_operation="EXPORT CATALOG"
             self.set_busy(True)
             self.export_catalog_worker(self.catalog_snapshot)
 
@@ -5276,19 +5042,24 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.query_one("#status",Static).update(message)
 
         def export_catalog_finished(self,result,error):
+            self.offline_operation=None
             self.set_busy(False)
-            label=f"EXPORT CATALOG / SAVED | {result['path']} | {result['sheets']}" if result else f"EXPORT CATALOG / {error}"
+            label=f"EXPORT CATALOG / SAVED | {result['path']} | {result['sheets']} | Members without caption: {result.get('unmatched_members',0)}" if result else f"EXPORT CATALOG / {'STOPPED' if self.stop_event.is_set() else error} | Previous file retained"
             self.query_one("#status",Static).update(label)
             self.info(label,"success" if result else "error")
 
         def resume_selected_item(self):
             if self.busy or self.active_run is not None:
                 return
-            selected=self.query_one("#applied_query_list",OptionList).highlighted_option
-            if selected and selected.id.startswith("J"):
-                self.action_start_collection(selected.id)
+            entry=self.selected_entry()
+            if not entry:
+                self.info("SELECT Q OR J","warning")
+            elif not entry[1]:
+                self.info("JOB PLAN REQUIRED","warning")
+            elif entry[0].startswith("J"):
+                self.action_start_collection(entry[0])
             else:
-                self.resume_selected_query(selected.id if selected else None)
+                self.resume_selected_query(entry[0])
 
         def selection_file(self) -> Path:
             return resolve_output_path(self.output_value()) / "applied_queries.json"
@@ -5306,26 +5077,24 @@ def launch_terminal_ui(args, return_app: bool = False):
                 return
             from textual.widgets.option_list import Option
             listing = self.query_one("#applied_query_list", OptionList)
-            previous = listing.highlighted_option
-            focused = previous.id if previous else None
-            listing.clear_options()
-            for item in self.applied_queries:
-                cfg = item["query"]
-                label = (f"{item['query_id']}  {cfg['code']}/{cfg.get('cube_type','FY')}"
-                         f"  {cfg['cube']}  X:{len(cfg['x'])} Y:{len(cfg['y'])}"
-                         f" V:{len(cfg['measures'])}  W:{cfg['workers']}  "
-                         f"{self.query_states.get(item['query_id'], 'PLANNED')}")
-                listing.add_option(Option(label, id=item["query_id"]))
-            ready=[j for j in self.applied_jobs if j["status"]=="READY"]
-            for j in ready:
-                listing.add_option(Option(self.job_label(j),id=j["job_id"]))
-            if self.applied_queries or ready:
-                ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
-                listing.highlighted = ids.index(focused) if focused in ids else 0
+            with listing.prevent(OptionList.OptionHighlighted):
+                listing.clear_options()
+                for item in self.applied_queries:
+                    cfg = item["query"]
+                    label = (f"{item['query_id']}  {cfg['code']}/{cfg.get('cube_type','FY')}"
+                             f"  {cfg['cube']}  X:{len(cfg['x'])} Y:{len(cfg['y'])}"
+                             f" V:{len(cfg['measures'])}  W:{cfg['workers']}  "
+                             f"{self.query_states.get(item['query_id'], 'PLANNED')}")
+                    listing.add_option(Option(label, id=item["query_id"]))
+                ready=[j for j in self.applied_jobs if j["status"]=="READY"]
+                for j in ready:
+                    listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+                if self.applied_queries or ready:
+                    ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
+                    listing.highlighted = ids.index(self.active_selection_id) if self.active_selection_id in ids else None
             self.query_one("#applied_title", Static).update(
                 f"APPLIED — {len(self.applied_queries)} QUERY / {len(ready)} JOB")
-            self.query_one("#selected_query_summary", Static).update(
-                "RUN QUERIES: Q | START COLLECTION: J | RESUME: selected item")
+            self.refresh_selection_actions()
 
         def query_config(self) -> dict:
             if not self.applied_queries:
@@ -5348,19 +5117,20 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.selection_revision = envelope["revision"]
             self.update_query_summary()
 
-        def manage_applied(self, action: str) -> None:
+        def manage_applied(self, action: str, item_id=None) -> None:
             if self.active_run is not None:
                 self.info("Cannot edit applied list during collection.", "warning")
                 return
             listing = self.query_one("#applied_query_list", OptionList)
             selected = listing.highlighted_option
-            if selected is None:
+            item_id=item_id or (selected.id if selected else None)
+            if item_id is None:
                 self.info("Select an Applied Query first.", "warning")
                 return
             if self.busy:
                 return
-            if selected.id.startswith("J"):
-                self.manage_job(selected.id,action)
+            if item_id.startswith("J"):
+                self.manage_job(item_id,action)
                 return
             if action=="edit":
                 self.info("Use QUERY DESIGNER for Q items","warning")
@@ -5371,7 +5141,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     envelope, legacy = read_applied_queries(path)
                     entries = envelope["queries"]
                     index = next((i for i, item in enumerate(entries)
-                                  if item["query_id"] == selected.id), -1)
+                                  if item["query_id"] == item_id), -1)
                     if index < 0:
                         raise ValueError("Applied Query changed; select it again")
                     if action == "remove":
@@ -5389,7 +5159,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.applied_config = (self.applied_queries[-1]["query"]
                                        if self.applied_queries else None)
                 self.update_query_summary()
-                self.info(f"Applied Query {selected.id}: {action}", "success")
+                self.info(f"Applied Query {item_id}: {action}", "success")
             except (OSError, ValueError, TimeoutError) as exc:
                 self.info(f"Cannot edit Applied List: {exc}", "warning")
 
@@ -5592,7 +5362,11 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.call_from_thread(self.prepare_finished, result, error, failed)
 
         def prepare_progress(self, event, data) -> None:
-            if event == "auth_credentials":
+            if event=="preparation_created":
+                self.info(f"{data['job_id']} / PREPARATION SAVED")
+            elif event=="activity":
+                self.info(data["message"])
+            elif event == "auth_credentials":
                 if (data["token"], data["cookie"]) != (self.last_token_value, self.last_cookie_value):
                     self.collection_auth_updated(data["token"], data["cookie"], False)
             elif event == "auth_status":
@@ -5637,6 +5411,8 @@ def launch_terminal_ui(args, return_app: bool = False):
                 summary=data["summary"]
                 self.prepare_unresolved = summary.get("unresolved_fields", 0)
                 self.info(f"WEB FIELDS UNRESOLVED: {self.prepare_unresolved:,}", "warning" if self.prepare_unresolved else "info")
+                if "recovered_requests" in summary:
+                    self.info(f"RECOVERY | {summary['recovered_requests']} requests requeued | {summary.get('requests',{}).get('FAILED',{}).get('requests',0)} terminal failures remain")
                 self.info(f"PREPARE SUMMARY | Members {summary.get('discovered_members',0):,} | Jobs {summary.get('jobs',0):,} | Requests {sum(v.get('requests',0) for v in summary.get('requests',{}).values()):,} | Cells {summary.get('coverage',{}).get('planned',0):,}")
 
         def prepare_finished(self, result, error, failed=False) -> None:
@@ -5686,81 +5462,70 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.update_member_summary()
 
         def update_member_summary(self) -> None:
-            snapshot = self.member_inventory
-            panel = self.query_one("#member_status", Static)
-            if snapshot.get("error"):
-                panel.update("MEMBER INVENTORY | SUMMARY UNAVAILABLE\n" + snapshot["error"])
-                return
-            total_saved = total_expected = total_dims = total_done = 0
-            counted = partial = failed = ready = available = unresolved_views = unresolved_measures = 0
-            lines = []
-            for code in QUERY_PROFILES:
-                values = []
-                for kind in CUBE_TYPES:
-                    cube = snapshot["cubes"].get(f"{code}/{kind}", {})
-                    if not cube.get("available"):
-                        values.append(f"{kind}: {'N/A' if cube.get('availability') == 'NOT_AVAILABLE' else 'MISSING'}")
-                        continue
-                    available += 1
-                    unresolved_views += cube.get("unresolved_views", 0)
-                    unresolved_measures += cube.get("unresolved_measures", 0)
-                    states = list(cube["hierarchies"].values())
-                    saved = sum(v["saved"] for v in states)
-                    expected = sum(v["expected"] for v in states if v["expected"] is not None)
-                    done = sum(v["status"] in ("COMPLETE", "EMPTY") for v in states)
-                    n = cube["total"]
-                    total_saved += saved
-                    total_expected += expected
-                    total_dims += n
-                    total_done += done
-                    counted += sum(v["expected"] is not None for v in states)
-                    partial += sum(v["status"] == "PARTIAL" for v in states)
-                    failed += sum(v["status"] == "FAILED" or bool(v.get("error")) for v in states)
-                    ready += bool(n and done == n and not cube.get("unresolved_views", 0))
-                    values.append(f"{kind}: {saved:,} ({done}/{n})")
-                lines.append(f"{code}  " + "  |  ".join(values))
-            title = "MEMBER INVENTORY | WEB DIMENSIONS ONLY"
-            if not snapshot.get("prep"):
-                title += " / NOT PREPARED"
-            panel.update(
-                title + "\n"
-                f"SAVED: {total_saved:,} | EXPECTED (COUNTED): {total_expected:,} | COUNTS: {counted:,}/{total_dims:,}\n"
-                f"HIERARCHIES: {total_done:,}/{total_dims:,} | PARTIAL: {partial:,} | FAILED: {failed:,} | READY CUBES: {ready}/{available}\n"
-                f"UNRESOLVED VIEWS: {unresolved_views:,} | MEASURES: {unresolved_measures:,}\n"
-                + "\n".join(lines))
+            self.update_catalog_summary()
 
         def update_catalog_summary(self) -> None:
-            totals = dict(total=0, verified=0, mapped=0, unverified=0,
-                          unsupported=0, selectable=0)
-            available = views = measures = 0
-            lines = []
+            from rich.table import Table
+            totals=dict(total=0,verified=0,mapped=0,unverified=0,unsupported=0,selectable=0)
+            saved=expected=done=hierarchies=counted=partial=failed=ready=available=0
+            views=measures=unresolved_views=unresolved_measures=0
+            snapshot=self.member_inventory
+            matrix=Table(box=None,expand=True,padding=(0,1),show_header=True,header_style="bold #91d1e3")
+            matrix.add_column("CLASS",no_wrap=True,width=6)
+            for kind in CUBE_TYPES:
+                matrix.add_column(kind,ratio=1)
             for code in QUERY_PROFILES:
-                values = []
+                cells=[]
                 for kind in CUBE_TYPES:
-                    profile, catalog, _ = self.catalog_snapshot[f"{code}/{kind}"]
-                    summary = catalog_verification_summary(catalog)
-                    status = profile["availability"]
-                    self.catalog_statuses[f"{code}/{kind}"] = status
-                    available += status == "AVAILABLE" and bool(catalog.get("web_scope_ready"))
-                    if status == "NOT_AVAILABLE" or not catalog.get("web_scope_ready"):
-                        values.append(f"{kind}: {status} / NO WEB CATALOG")
+                    key=f"{code}/{kind}"
+                    profile,catalog,_=self.catalog_snapshot.get(key,({}, {}, []))
+                    status=profile.get("availability","UNKNOWN")
+                    self.catalog_statuses[key]=status
+                    inventory=snapshot.get("cubes",{}).get(key,{})
+                    if status=="NOT_AVAILABLE":
+                        cells.append(Text("N/A",style="#8599a5"))
                         continue
-                    views += catalog.get("view_count", 0)
-                    measures += catalog.get("data_count", 0)
-                    for key in totals:
-                        totals[key] += summary[key]
-                    values.append(f"{kind}: {summary['verified']}/{summary['total']}"
-                                  f" ({status})")
-                lines.append(f"{code}  " + "  |  ".join(values))
-            coverage = 100 * totals["verified"] / totals["total"] if totals["total"] else 0
-            self.query_one("#catalog_status", Static).update(
-                "WEB FIELD CATALOG | GETSTRUCTURE ONLY\n"
-                f"FIELDS: {totals['total']:,} | VERIFIED: {totals['verified']:,} "
-                f"({coverage:.2f}%) | MAPPED: {totals['mapped']:,} | "
-                f"UNVERIFIED: {totals['unverified']:,} | UNSUPPORTED: {totals['unsupported']:,}\n"
-                f"VIEWS: {views:,} | MEASURES: {measures:,} | SELECTABLE: {totals['selectable']:,} | CUBES AVAILABLE: "
-                f"{available}/{len(QUERY_PROFILES) * len(CUBE_TYPES)}\n"
-                + "\n".join(lines))
+                    if not catalog.get("web_scope_ready"):
+                        cells.append(Text("CATALOG REQUIRED" if status=="AVAILABLE" else status,style="#dfbf86"))
+                        continue
+                    summary=catalog_verification_summary(catalog)
+                    available+=status=="AVAILABLE"
+                    views+=catalog.get("view_count",0)
+                    measures+=catalog.get("data_count",0)
+                    for k in totals:
+                        totals[k]+=summary[k]
+                    states=list(inventory.get("hierarchies",{}).values())
+                    n=inventory.get("total")
+                    complete=sum(v["status"] in ("COMPLETE","EMPTY") for v in states)
+                    saved+=sum(v["saved"] for v in states)
+                    expected+=sum(v["expected"] for v in states if v["expected"] is not None)
+                    done+=complete
+                    hierarchies+=n or 0
+                    counted+=sum(v["expected"] is not None for v in states)
+                    partial+=sum(v["status"]=="PARTIAL" for v in states)
+                    failed+=sum(v["status"]=="FAILED" or bool(v.get("error")) for v in states)
+                    unresolved_views+=inventory.get("unresolved_views",0)
+                    unresolved_measures+=inventory.get("unresolved_measures",0)
+                    ready+=bool(n and complete==n and not inventory.get("unresolved_views",0))
+                    h=f"{complete}/{n}" if n is not None and not snapshot.get("error") else "—"
+                    cells.append(Text.assemble((f"F {summary['verified']}/{summary['total']}","#91d1e3"),
+                                               "  |  ",(f"H {h}","#79c7aa" if n and complete==n else "#dfbf86")))
+                matrix.add_row(code,*cells)
+            coverage=100*totals["verified"]/totals["total"] if totals["total"] else 0
+            self.query_one("#catalog_status",Static).update(Text(
+                f"GETSTRUCTURE | CUBES {available}/{len(QUERY_PROFILES)*len(CUBE_TYPES)} | FIELDS {totals['total']:,} | "
+                f"VERIFIED {totals['verified']:,} ({coverage:.2f}%) | MAPPED {totals['mapped']:,} | "
+                f"UNVERIFIED {totals['unverified']:,} | UNSUPPORTED {totals['unsupported']:,}\n"
+                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,} | F = Verified / Total; H = Complete / Total hierarchies"))
+            if snapshot.get("error"):
+                member_text="MEMBER INVENTORY / SUMMARY UNAVAILABLE | "+str(snapshot["error"])
+            else:
+                source="LOCAL" if snapshot.get("prep") else "MULTI-PREPARATION" if any(c.get("source_preparation") for c in snapshot.get("cubes",{}).values()) else "NOT PREPARED"
+                member_text=(f"MEMBERS {saved:,} / {expected:,} COUNTED | HIERARCHIES {done}/{hierarchies} | COUNTS {counted}/{hierarchies} | "
+                             f"PARTIAL {partial} | FAILED {failed} | READY CUBES {ready}/{available} | {source}\n"
+                             f"UNRESOLVED VIEWS {unresolved_views:,} | MEASURES {unresolved_measures:,}")
+            self.query_one("#member_status",Static).update(Text(member_text))
+            self.query_one("#cube_matrix",Static).update(matrix)
 
         def start_catalog_workflow(self,mode):
             if self.busy or self.active_run is not None or self.catalog_running or self.auth_check_running:
@@ -5928,9 +5693,8 @@ def launch_terminal_ui(args, return_app: bool = False):
                         and self._batch_pid_alive(manifest.get("pid"))):
                     self.active_run = path
                     self.last_run_path = path
-                    self.query_one("#start", Button).disabled = True
-                    self.query_one("#stop", Button).disabled = False
-                    self.query_one("#force_stop", Button).disabled = False
+                    self.set_busy(True)
+                    self.query_one("#collection_metrics",Static).update("CUSTOM QUERY BATCH | Per-worker details in worker terminals")
                     self.info(f"Reconnected to active batch: {path.name}", "success")
                     self.poll_selected_run()
                     return
@@ -5951,13 +5715,15 @@ def launch_terminal_ui(args, return_app: bool = False):
                 )
             self.active_run = path
             self.last_run_path = path
+            self.stop_event.clear()
             for name in ("token","cookie","output"):
                 self.query_one("#"+name,Input).disabled=True
             for name in ("save","reload","clear_token","clear_cookie"):
                 self.query_one("#"+name,Button).disabled=True
             self.query_one("#start", Button).disabled = True
             self.query_one("#stop", Button).disabled = False
-            self.query_one("#force_stop", Button).disabled = False
+            self.set_busy(True)
+            self.query_one("#collection_metrics",Static).update("CUSTOM QUERY BATCH | Per-worker details in worker terminals")
             self.query_one("#status", Static).update("STARTING / " + path.name)
 
         def start_selected_query(self) -> None:
@@ -6089,9 +5855,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.active_run = None
                 self.batch_process = None
                 self.set_busy(False)
-                self.query_one("#start", Button).disabled = False
-                self.query_one("#stop", Button).disabled = True
-                self.query_one("#force_stop", Button).disabled = True
+                self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
 
     # ========================================================
     # DEDICATED QUERY DESIGNER — same Textual framework, separate process.

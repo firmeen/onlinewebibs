@@ -2754,7 +2754,7 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None
     summary=json.loads(prep["summary_json"] or "{}")
     if (summary.get("scope")!="WEB_ONLY" or summary.get("planner_version")!=PLANNER_VERSION
             or summary.get("plan_policy")!=PLAN_POLICY
-            or prep["catalog_hash"]!=inventory_fingerprint(catalogs)):
+            or not execution_plan_matches(db,prep,catalogs)):
         raise RuntimeError("Saved plan is not the current web-only scope; run --prepare first")
     settings=summary.get("plan_settings") or {}
     if workers is None:
@@ -2810,7 +2810,7 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.formatting.rule import CellIsRule
     from openpyxl.utils import get_column_letter
-    from oic_all_dim_prepare import classify_fields, inventory_fingerprint, inventory_checkpoint
+    from oic_all_dim_prepare import classify_fields, saved_scope_matches, inventory_checkpoint
     destination=Path(destination or PROJECT_ROOT/"output"/"catalog"/"OIC_CATALOG.xlsx")
     destination.parent.mkdir(parents=True,exist_ok=True)
     temp=destination.with_name(destination.stem+"."+uuid.uuid4().hex+".tmp.xlsx")
@@ -2832,13 +2832,16 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
         if stop and stop():
             raise RuntimeError("Catalog export stopped")
 
+    row_counts={ws.title:1 for ws in sheets}
+
     def append(ws,values):
-        if ws.max_row>=1048576:
+        row_counts[ws.title]+=1
+        row=row_counts[ws.title]
+        if row>1048576:
             raise RuntimeError("Catalog exceeds Excel row limit; original file retained")
-        ws.append(values)
-        # Captions are literal text, never Excel formulas.
-        for cell in ws[ws.max_row]:
-            if isinstance(cell.value,str):
+        for col,value in enumerate(values,1):
+            cell=ws.cell(row,col,value)
+            if isinstance(value,str):
                 cell.data_type="s"
 
     def clean_note(value):
@@ -2852,9 +2855,8 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
             conn=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=10)
             conn.row_factory=sqlite3.Row
             conn.execute("BEGIN")
-            candidates=conn.execute("""SELECT id FROM oic_preparations WHERE catalog_hash=?
-                AND status IN ('READY','PREPARING') ORDER BY created_at DESC""",
-                (inventory_fingerprint(catalogs),)).fetchall()
+            candidates=conn.execute("""SELECT id FROM oic_preparations
+                WHERE status IN ('READY','PREPARING') ORDER BY created_at DESC""").fetchall()
         else:
             candidates=[]
         for cube,(profile,catalog,fields) in catalogs.items():
@@ -2872,6 +2874,8 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
             if conn:
                 for row in candidates:
                     pid=row["id"]
+                    if not saved_scope_matches(conn,pid,{cube:catalogs[cube]}):
+                        continue
                     if conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND cube=? AND error LIKE 'SOURCE_VERSION_CHANGED%' LIMIT 1",(pid,cube)).fetchone():
                         continue
                     cp={h:inventory_checkpoint(conn,pid,cube,h) for h in dimensions}
@@ -2887,7 +2891,7 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
                 support="SUPPORTED" if status=="VERIFIED" else "UNSUPPORTED" if status=="UNSUPPORTED" else "UNKNOWN"
                 verification=status if status in ("VERIFIED","MAPPED","UNVERIFIED") else (
                     field.get("reported_status") if field.get("reported_status") in ("VERIFIED","MAPPED","UNVERIFIED") else "UNKNOWN")
-                eligible=mdx in (dimensions if typ=="DIMENSION" else measures)
+                eligible=(status in ("VERIFIED","MAPPED") and mdx in (dimensions if typ=="DIMENSION" else measures))
                 ready=availability=="AVAILABLE" and eligible
                 counts[support]+=1
                 if verification in counts:
@@ -2978,18 +2982,29 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
         temp.unlink(missing_ok=True)
 
 
+def execution_plan_matches(db,prep,catalogs):
+    from oic_all_dim_prepare import inventory_fingerprint, saved_scope_matches, selected_cubes
+    summary=json.loads(prep["summary_json"] or "{}")
+    settings=summary.get("plan_settings") or {}
+    try:
+        if settings.get("scope"):
+            selected=selected_cubes(catalogs,settings)
+            return saved_scope_matches(db.conn,prep["id"],selected)
+        return prep["catalog_hash"]==inventory_fingerprint(catalogs)
+    except (ValueError,KeyError):
+        return False
+
+
 def select_execution_plan(db,catalogs,prep_id=None):
-    from oic_all_dim_prepare import inventory_fingerprint
     if prep_id:
         return db.get_preparation(prep_id)
-    rows=db.conn.execute("""SELECT * FROM oic_preparations WHERE catalog_hash=?
-        AND status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
+    rows=[dict(row) for row in db.conn.execute("""SELECT * FROM oic_preparations
+        WHERE status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
         AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)
-        ORDER BY created_at DESC""",(inventory_fingerprint(catalogs),)).fetchall()
+        ORDER BY created_at DESC""") if execution_plan_matches(db,row,catalogs)]
     if len(rows)>1:
         raise RuntimeError("Multiple saved plans; specify --prep-id or select a J in Main UI")
-    return dict(rows[0]) if rows else None
-
+    return rows[0] if rows else None
 
 def build_parser():
     parser=argparse.ArgumentParser(description=__doc__)

@@ -1,6 +1,6 @@
 import { createCliRenderer } from "@opentui/core";
 import { createRoot, useKeyboard, useTerminalDimensions } from "@opentui/react";
-import React, { useEffect, useMemo, useRef, useState, createContext, useContext } from "react";
+import React, { useEffect, useId, useRef, useState, createContext, useContext } from "react";
 import type { ReactNode } from "react";
 
 type Mode = "main" | "query" | "job";
@@ -132,35 +132,39 @@ process.on("SIGTERM",()=>{void closeApp()});
 
 function useLayout(){const {width,height}=useTerminalDimensions();return {width,height,compact:width<100||height<30,expanded:width>=150&&height>=42}}
 type FocusEntry={id:string;run:()=>void};
-type FocusContextValue={focused:string;register:(entry:FocusEntry)=>()=>void;focus:(id:string)=>void;modal:boolean};
-const FocusContext=createContext<FocusContextValue>({focused:"",register:()=>()=>{},focus:()=>{},modal:false});
-function FocusScope({children,modal=false}:{children:ReactNode;modal?:boolean}){
+type FocusContextValue={focused:string;register:(entry:FocusEntry)=>()=>void;focus:(id:string)=>void;modal:string|null;registerModal:(id:string)=>()=>void};
+const FocusContext=createContext<FocusContextValue>({focused:"",register:()=>()=>{},focus:()=>{},modal:null,registerModal:()=>()=>{}});
+function FocusScope({children}:{children:ReactNode}){
   const [focused,setFocused]=useState("");
+  const [modals,setModals]=useState<string[]>([]);
+  const modal=modals.at(-1)??null;
+  const registerModal=useRef((id:string)=>{setModals(old=>[...old,id]);setFocused(id+"-no");return()=>setModals(old=>old.filter(v=>v!==id))}).current;
   const entries=useRef(new Map<string,FocusEntry>());
   const register=useRef((e:FocusEntry)=>{entries.current.set(e.id,e);return()=>{entries.current.delete(e.id)}}).current;
   useKeyboard(key=>{
-    if(modal)return;
     if(key.name==="tab"){
-      const ids=[...entries.current.keys()];if(!ids.length)return;
+      const ids=[...entries.current.keys()].filter(id=>!modal||id.startsWith(modal+"-"));if(!ids.length)return;
       const i=ids.indexOf(focused);setFocused(ids[(i+(key.shift?-1:1)+ids.length)%ids.length]);
-    }else if((key.name==="return"||key.name==="space")&&focused&&!focused.startsWith("input-")){
+    }else if((key.name==="return"||key.name==="space")&&focused&&!focused.startsWith("input-")&&(!modal||focused.startsWith(modal+"-"))){
       entries.current.get(focused)?.run();
     }
   });
-  return <FocusContext.Provider value={{focused,register,focus:setFocused,modal}}>{children}</FocusContext.Provider>
+  return <FocusContext.Provider value={{focused,register,focus:setFocused,modal,registerModal}}>{children}</FocusContext.Provider>
 }
 function Button({id,label:caption,onPress,disabled=false,selected=false,danger=false,primary=false,flex=1,height=3}:{id:string;label:string;onPress:()=>void;disabled?:boolean;selected?:boolean;danger?:boolean;primary?:boolean;flex?:number;height?:number}){
   const ctx=useContext(FocusContext),ref=useRef(onPress);ref.current=onPress;
+  disabled=disabled||Boolean(ctx.modal&&!id.startsWith(ctx.modal+"-")&&id!=="stop"&&id!=="query-stop");
   useEffect(()=>disabled?undefined:ctx.register({id,run:()=>ref.current()}),[id,disabled,ctx.register]);
   const active=ctx.focused===id, color=disabled?"#202a32":danger?palette.danger:selected?palette.selected:primary?palette.primary:palette.secondary;
-  return <box flexGrow={flex} flexShrink={1} minWidth={5} height={height} backgroundColor={color}
+  return <box flexGrow={flex} flexBasis={flex?0:"auto"} flexShrink={1} minWidth={5} height={height} backgroundColor={color}
     border={height>1} borderColor={active?palette.accent:palette.line} justifyContent="center" alignItems="center"
     onMouseDown={()=>{if(!disabled){ctx.focus(id);onPress()}}}>
-    <text fg={disabled?palette.muted:palette.text}>{caption}</text>
+    <text fg={disabled?palette.muted:palette.text} wrapMode="none" truncate textAlign="center">{caption}</text>
   </box>
 }
 function InputField({id,caption,value,onChange,width,disabled=false}:{id:string;caption:string;value:string;onChange:(s:string)=>void;width?:number;disabled?:boolean}){
   const ctx=useContext(FocusContext),fid="input-"+id;
+  disabled=disabled||Boolean(ctx.modal);
   useEffect(()=>disabled?undefined:ctx.register({id:fid,run:()=>{}}),[fid,disabled,ctx.register]);
   return <box flexDirection="column" flexGrow={1} minWidth={8} width={width}>
     <text fg={palette.muted}>{caption}</text>
@@ -175,7 +179,7 @@ function Panel({title,children,flex=0}:{title:string;children:ReactNode;flex?:nu
   </box>
 }
 function Row({children}:{children:ReactNode}){return <box flexDirection="row" gap={1} flexShrink={0}>{children}</box>}
-function Bar({value,max}:{value:number;max:number}){const p=max>0?Math.min(100,Math.max(0,value/max*100)):0;return <box flexDirection="row" height={1}><box backgroundColor="#273542" flexGrow={1} height={1}><box backgroundColor={palette.primary} width={p+"%"} height={1}/></box><text fg={palette.text}> {max>0?p.toFixed(2)+"%":"—"}</text></box>}
+function Bar({value,max}:{value:number;max:number}){const p=max>0?Math.min(100,Math.max(0,value/max*100)):0;return <box flexDirection="row" height={1}><box backgroundColor="#273542" flexGrow={1} height={1}><box backgroundColor={palette.primary} width={(p+"%") as `${number}%`} height={1}/></box><text fg={palette.text}> {max>0?p.toFixed(2)+"%":"—"}</text></box>}
 function Header({title,children}:{title:string;children?:ReactNode}){return <Row><box flexGrow={1}><text fg={palette.accent}>{title}</text></box>{children}</Row>}
 function useCommand(){
   const [error,setError]=useState(""),[pending,setPending]=useState(false);
@@ -192,8 +196,11 @@ function useCommand(){
 }
 type Confirm={message:string;action:()=>void};
 function ConfirmPanel({confirm,onCancel}:{confirm:Confirm;onCancel:()=>void}){
+  const id="confirm-"+useId(),ctx=useContext(FocusContext);
+  useEffect(()=>ctx.registerModal(id),[id,ctx.registerModal]);
+  useKeyboard(k=>{if(k.name==="escape"&&ctx.modal===id)onCancel()});
   return <Panel title="ยืนยันการดำเนินการ"><text fg={palette.warning}>{confirm.message}</text><Row>
-    <Button id="confirm-no" label="ยกเลิก" onPress={onCancel}/><Button id="confirm-yes" label="ยืนยัน" primary onPress={()=>{onCancel();confirm.action()}}/>
+    <Button id={id+"-no"} label="ยกเลิก" onPress={onCancel}/><Button id={id+"-yes"} label="ยืนยัน" primary onPress={()=>{onCancel();confirm.action()}}/>
   </Row></Panel>
 }
 function AuthPanel({auth,busy,offline,onAuth}:{auth:Auth;busy:boolean;offline:boolean;onAuth:()=>void}){
@@ -202,9 +209,9 @@ function AuthPanel({auth,busy,offline,onAuth}:{auth:Auth;busy:boolean;offline:bo
   const remaining=auth.jwt.expires_at?duration(auth.jwt.expires_at-now):"—";
   const allow=!offline&&(!busy||["WAITING_AUTH","AUTH_RETRY_WAIT"].includes(auth.auth.state));
   if(layout.compact)return <Row><box flexGrow={1}><text fg={palette.good}>JWT {label(auth.jwt.status)} {remaining} | Cookie {label(auth.cookie.status)} | {label(auth.auth.state)}</text></box><Button id="auth" label="ยืนยันตัวตน" height={1} disabled={!allow} onPress={onAuth}/></Row>
-  return <Row><box flexGrow={1}><Panel title="BEARER JWT"><text fg={auth.jwt.status==="VALID"?palette.good:palette.warning}>{label(auth.jwt.status)} | {remaining}</text><text fg={palette.muted}>หมดอายุ {auth.jwt.expires} | ต่ออายุ {auth.jwt.refresh_count}</text></Panel></box>
-    <box flexGrow={1}><Panel title="COOKIE SESSION"><text fg={auth.cookie.status==="VALID"?palette.good:palette.warning}>{label(auth.cookie.status)}</text><text fg={palette.muted}>ตรวจล่าสุด {stamp(auth.cookie.last_check_at)}</text></Panel></box>
-    <box flexGrow={1}><Panel title="การยืนยันตัวตน"><text>{label(auth.auth.state)} | ครั้ง {auth.auth.attempts} | ไม่สำเร็จ {auth.auth.failures}</text><Button id="auth" label="ยืนยันตัวตน" height={1} primary disabled={!allow} onPress={onAuth}/></Panel></box></Row>
+  return <Row><box flexGrow={1} flexBasis={0}><Panel title="BEARER JWT"><text fg={auth.jwt.status==="VALID"?palette.good:palette.warning}>{label(auth.jwt.status)} | {remaining}</text><text fg={palette.muted}>หมดอายุ {auth.jwt.expires} | ต่ออายุ {auth.jwt.refresh_count}</text></Panel></box>
+    <box flexGrow={1} flexBasis={0}><Panel title="COOKIE SESSION"><text fg={auth.cookie.status==="VALID"?palette.good:palette.warning}>{label(auth.cookie.status)}</text><text fg={palette.muted}>ตรวจล่าสุด {stamp(auth.cookie.last_check_at)}</text></Panel></box>
+    <box flexGrow={1} flexBasis={0}><Panel title="การยืนยันตัวตน"><text>{label(auth.auth.state)} | ครั้ง {auth.auth.attempts} | ไม่สำเร็จ {auth.auth.failures}</text><Button id="auth" label="ยืนยันตัวตน" height={1} primary disabled={!allow} onPress={onAuth}/></Panel></box></Row>
 }
 function CatalogTable({overview}:{overview:Overview}){
   const {compact,expanded}=useLayout();const cubes=overview.cubes;
@@ -218,14 +225,14 @@ function CatalogTable({overview}:{overview:Overview}){
     {compact?<><Row>{categories.map(c=><Button key={c} id={"cat-"+c} label={c} height={1} selected={c===category} onPress={()=>setCategory(c)}/>)}</Row>
       {years.map(y=><Row key={y}><box width={20}><text>{yearLabels[y]}</text></box><text>{cell(get(category,y))}</text></Row>)}</>
       :<><box flexDirection="row" backgroundColor={palette.surface}><box width={expanded?28:24}><text fg={palette.accent}>ประเภทประกันภัย</text></box>{years.map(y=><box key={y} flexGrow={1} flexBasis={0}><text fg={palette.accent}>{yearLabels[y]}</text><Row><box flexGrow={1} flexBasis={0}><text fg={palette.muted}>ฟิลด์</text></box><box flexGrow={1} flexBasis={0}><text fg={palette.muted}>มุมมอง</text></box></Row></box>)}</box>
-      {categories.map((code,i)=><box key={code} flexDirection="row" backgroundColor={i%2?palette.surface:palette.bg}><box width={expanded?28:24}><text>{get(code,"FY")?.category_label??code}</text></box>{years.map(y=>{const c=get(code,y);return <box key={y} flexGrow={1} flexBasis={0} flexDirection="row">{c?.catalog_ready?<><box flexGrow={1} flexBasis={0}><text fg={palette.accent}>{fraction(c.fields?.verified,c.fields?.total)}</text></box><box flexGrow={1} flexBasis={0}><text fg={palette.warning}>{fraction(c.inventory.hierarchies_complete,c.inventory.hierarchies_total)}</text></box></>:<text fg={palette.muted}>{cell(c)}</text>}</box>})}</box>)}</>}
+      {categories.map((code,i)=><box key={code} flexDirection="row" backgroundColor={i%2?palette.surface:palette.bg}><box width={expanded?28:24}><text wrapMode="none" truncate>{get(code,"FY")?.category_label??code}</text></box>{years.map(y=>{const c=get(code,y);return <box key={y} flexGrow={1} flexBasis={0} flexDirection="row">{c?.catalog_ready?<><box flexGrow={1} flexBasis={0}><text fg={palette.accent}>{fraction(c.fields?.verified,c.fields?.total)}</text></box><box flexGrow={1} flexBasis={0}><text fg={palette.warning}>{fraction(c.inventory.hierarchies_complete,c.inventory.hierarchies_total)}</text></box></>:<text fg={palette.muted} wrapMode="none" truncate>{cell(c)}</text>}</box>})}</box>)}</>}
     <text fg={palette.muted}>ฟิลด์: ตรวจสอบแล้ว / ทั้งหมด | มุมมอง: เก็บสมาชิกครบ / ทั้งหมด</text></>
 }
 function Monitor({op,auth,onStop,onForce}:{op:Operation;auth:Auth;onStop:()=>void;onForce:()=>void}){
   const p=op.progress;const {compact}=useLayout();
   if(!op.busy)return <box height={1}><text fg={palette.good}>การทำงาน | {op.last_result?label(op.last_result.state)+" "+(op.last_result.error??op.last_result.errors?.join("; ")??""):"พร้อมใช้งาน"}</text></box>
   return <box border={!compact} borderColor={palette.line} flexDirection="column" flexShrink={0}>
-    <Row><box flexGrow={1}><text fg={palette.accent}>{p.job_id??""} {op.kind} | {label(p.state??"STARTING")} {p.cube??""}</text></box><Button id="stop" label="หยุด" height={1} danger flex={0} onPress={onStop}/>{op.can_force_stop&&<Button id="force" label="หยุดทันที" height={1} danger flex={0} onPress={onForce}/>}</Row>
+    <Row><box flexGrow={1}><text fg={palette.accent}>{p.job_id??""} {op.kind} | {label(p.state??"STARTING")} {p.cube??""}</text></box><Button id="stop" label="หยุด" height={1} danger flex={0} disabled={!op.id} onPress={onStop}/>{op.can_force_stop&&<Button id="force" label="หยุดทันที" height={1} danger flex={0} onPress={onForce}/>}</Row>
     {p.cells_planned!==undefined?<><Bar value={p.cells_covered??0} max={p.cells_planned}/><text>เซลล์ {fraction(p.cells_covered,p.cells_planned)} | งาน {fraction(p.jobs_done,p.jobs_total)} | ไม่สำเร็จ {count(p.failed)} | แบ่ง {count(p.splits)}</text><text fg={palette.muted}>คำขอ {fraction(p.requests_running,p.workers)} | {p.speed?.toFixed(1)??"—"} เซลล์/วินาที | เหลือ {duration(p.eta)}</text></>:p.total!==undefined?<Bar value={p.current??0} max={p.total}/>:null}
     {p.message&&<text>{p.message}</text>}
     {auth.auth.state!=="IDLE"&&<text fg={palette.warning}>การยืนยันตัวตน: {label(auth.auth.state)} {auth.auth.last_failure}</text>}
@@ -233,7 +240,7 @@ function Monitor({op,auth,onStop,onForce}:{op:Operation;auth:Auth;onStop:()=>voi
   </box>
 }
 function Settings({auth,busy,onClose,onRefresh,onAuth}:{auth:Auth;busy:boolean;onClose:()=>void;onRefresh:()=>void;onAuth:()=>void}){
-  const cmd=useCommand(),[output,setOutput]=useState(auth.output_dir),[clearToken,setClearToken]=useState(false),[clearCookie,setClearCookie]=useState(false);
+  const cmd=useCommand(),[output,setOutput]=useState(auth.output_dir),[revision,setRevision]=useState(auth.credentials_revision),[clearToken,setClearToken]=useState(false),[clearCookie,setClearCookie]=useState(false);
   // Avoid displaying secrets in a non-masked OpenTUI input. External .env edit is explicit.
   return <Panel title="ตั้งค่า / รายละเอียดการยืนยันตัวตน">
     <text>JWT {label(auth.jwt.status)} | เริ่ม {auth.jwt.issued} | หมดอายุ {auth.jwt.expires} | อายุ {auth.jwt.lifetime}</text>
@@ -243,16 +250,17 @@ function Settings({auth,busy,onClose,onRefresh,onAuth}:{auth:Auth;busy:boolean;o
     <text fg={palette.warning}>ใส่ข้อมูลรับรองใหม่ในไฟล์ .env ภายนอกขณะระบบว่าง แล้วกดโหลดใหม่ (ไม่แสดงค่าลับในหน้าจอ)</text>
     <InputField id="output" caption="โฟลเดอร์ผลลัพธ์คำขอ" value={output} disabled={busy} onChange={setOutput}/>
     <Row><Button id="clear-token" label="ล้าง JWT" selected={clearToken} disabled={busy} onPress={()=>setClearToken(!clearToken)}/><Button id="clear-cookie" label="ล้าง Cookie" selected={clearCookie} disabled={busy} onPress={()=>setClearCookie(!clearCookie)}/></Row>
-    <Row><Button id="reload" label="โหลด .env ใหม่" disabled={busy} onPress={()=>void cmd.run("auth.reload").then(onAuth)}/>
-      <Button id="save" label="บันทึก" primary disabled={busy||cmd.pending} onPress={()=>void cmd.run("auth.save",{revision:auth.credentials_revision,changes:{output_dir:output,...(clearToken?{token:""}:{}),...(clearCookie?{cookie:""}:{})}}).then(r=>{if(r){setClearToken(false);setClearCookie(false);onAuth()}})}/>
+    <Row><Button id="reload" label="โหลด .env ใหม่" disabled={busy} onPress={()=>void cmd.run<Auth>("auth.reload").then(r=>{if(r){setRevision(r.credentials_revision);setOutput(r.output_dir);setClearToken(false);setClearCookie(false);onAuth()}})}/>
+      <Button id="save" label="บันทึก" primary disabled={busy||cmd.pending||revision!==auth.credentials_revision} onPress={()=>void cmd.run<Auth>("auth.save",{revision,changes:{output_dir:output,...(clearToken?{token:""}:{}),...(clearCookie?{cookie:""}:{})}}).then(r=>{if(r){setRevision(r.credentials_revision);setClearToken(false);setClearCookie(false);onAuth()}})}/>
       <Button id="refresh-all" label="รีเฟรชทั้งหมด" disabled={busy} onPress={onRefresh}/>
       <Button id="query-output" label="ผลลัพธ์คำขอ" onPress={()=>void cmd.run("system.open_output",{target:"query"})}/>
       <Button id="settings-close" label="ปิด" onPress={onClose}/></Row>
+    {revision!==auth.credentials_revision&&<text fg={palette.warning}>ข้อมูลรับรองมีการเปลี่ยนแปลง กรุณาโหลดใหม่ก่อนบันทึก</text>}
     {cmd.error&&<text fg={palette.warning}>{cmd.error}</text>}
   </Panel>
 }
 function MainWindow({initial}:{initial:Snapshot}){
-  const layout=useLayout(),cmd=useCommand();const [state,setState]=useState(initial),[selected,setSelected]=useState<string|null>(null),[logs,setLogs]=useState<string[]>([]),[settings,setSettings]=useState(false),[confirm,setConfirm]=useState<Confirm|null>(null),[tab,setTab]=useState("ready");
+  const layout=useLayout(),cmd=useCommand(),focus=useContext(FocusContext);const [state,setState]=useState(initial),[selected,setSelected]=useState<string|null>(null),[logs,setLogs]=useState<string[]>([]),[settings,setSettings]=useState(false),[confirm,setConfirm]=useState<Confirm|null>(null),[tab,setTab]=useState("ready");
   useEffect(()=>bridge.subscribe(m=>{
     if(m.name==="auth.updated")setState(s=>({...s,auth:m.payload as Auth}));
     else if(m.name==="catalog.updated")setState(s=>({...s,overview:m.payload as Overview}));
@@ -260,21 +268,21 @@ function MainWindow({initial}:{initial:Snapshot}){
     else if(m.name.startsWith("operation."))setState(s=>({...s,operation:m.payload as Operation}));
     else if(m.name==="activity.append"||m.name==="system.error")setLogs(old=>[...old.slice(-1999),new Date().toLocaleTimeString()+" | "+(m.payload as {message:string}).message]);
   }),[]);
-  const op=state.operation,busy=op.busy,offline=["JOB_PLAN","CATALOG_EXPORT"].includes(op.kind);
+  const op=state.operation,busy=op.busy,offline=["JOB_PLAN","CATALOG_EXPORT","EXTERNAL_COLLECTION"].includes(op.kind);
   const ready=[...state.queries.map(q=>({id:q.id,scope:q.config.code+"/"+q.config.cube_type,config:String(q.config.workers)+" | "+q.config.x_chunk+" × "+q.config.y_chunk,status:"READY"})),...state.jobs.filter(j=>j.status==="READY").map(j=>({id:j.id,scope:j.config.scope?.length===15?"ทุกประเภท":j.config.scope?.join(", ")||"ทั้งหมด",config:j.config.workers+" | "+j.config.members_per_request+" × "+j.config.years_per_request,status:j.live_status}))];
   const pending=state.jobs.filter(j=>j.status==="PENDING").map(j=>({id:j.id,scope:j.config.scope?.join(", ")||"ทั้งหมด",config:j.config.workers+" | "+j.config.members_per_request+" × "+j.config.years_per_request,status:j.live_status}));
   const chosen=[...ready,...pending].find(v=>v.id===selected);
   const isJob=chosen?.id.startsWith("J");
   const action=(name:string,p:RecordValue={})=>void cmd.run(name,p);
-  const stop=()=>{if(op.id)action("operation.stop",{operation_id:op.id})};
+  const stop=()=>{if(op.id)void bridge.command("operation.stop",{operation_id:op.id}).catch(e=>cmd.setError(String(e)))};
   const force=()=>{if(op.id)void cmd.run("operation.force_stop",{operation_id:op.id},async e=>{if(e.failure.details?.confirmation)setConfirm({message:e.message,action:()=>action("operation.force_stop",{operation_id:op.id,confirmation:e.failure.details?.confirmation})});else throw e;return undefined})};
   const reload=()=>void cmd.run<Snapshot>("system.snapshot").then(v=>{if(v)setState(v)});
   const manage=(a:string)=>{if(!chosen)return;const p={id:chosen.id,action:a,revision:isJob?state.job_revision:state.query_revision};const run=()=>void cmd.run<Lists>(isJob?"job.manage":"query.manage",p).then(v=>{if(v){setState(s=>({...s,...v}));if(a==="remove")setSelected(null)}});if(a==="remove")setConfirm({message:"ลบรายการ "+chosen.id+" (ไม่ลบข้อมูลที่เก็บแล้ว)",action:run});else run()};
-  useKeyboard(k=>{if(!k.ctrl)return;if(k.name==="s")stop();if(k.name==="r"&&!busy)reload();if(k.name==="o")action("system.open_output");if(k.name==="d"&&!busy&&state.jobs.some(j=>j.status==="READY"))action("job.run")});
+  useKeyboard(k=>{if(!k.ctrl)return;if(k.name==="s")stop();if(focus.modal)return;if(k.name==="r"&&!busy)reload();if(k.name==="o")action("system.open_output");if(k.name==="d"&&!busy&&state.jobs.some(j=>j.status==="READY"))action("job.run")});
   function list(title:string,items:typeof ready){
     return <box flexGrow={1} flexBasis={0} minWidth={0}><Panel title={title+" — "+items.length}>
       <box flexDirection="row"><box width={8}><text fg={palette.muted}>รหัส</text></box><box flexGrow={1}><text fg={palette.muted}>ขอบเขต</text></box>{!layout.compact&&<box width={18}><text fg={palette.muted}>ตัวทำงาน | ชุด</text></box>}<box width={18}><text fg={palette.muted}>สถานะ</text></box></box>
-      <scrollbox height={Math.max(2,Math.min(8,items.length||2))}>{items.length?items.map(v=><box key={v.id} flexDirection="row" backgroundColor={v.id===selected?palette.selected:palette.bg} onMouseDown={()=>setSelected(v.id)}><box width={8}><text>{v.id}</text></box><box flexGrow={1} flexBasis={0}><text>{v.scope}</text></box>{!layout.compact&&<box width={18}><text>{v.config}</text></box>}<box width={18}><text fg={palette.good}>{label(v.status)}</text></box></box>):<text fg={palette.muted}>ยังไม่มีรายการ</text>}</scrollbox>
+      <scrollbox height={Math.max(2,Math.min(8,items.length||2))}>{items.length?items.map(v=><box key={v.id} flexDirection="row" backgroundColor={v.id===selected?palette.selected:palette.bg} onMouseDown={()=>setSelected(v.id)}><box width={8}><text>{v.id}</text></box><box flexGrow={1} flexBasis={0}><text wrapMode="none" truncate>{v.scope}</text></box>{!layout.compact&&<box width={18}><text>{v.config}</text></box>}<box width={18}><text fg={palette.good}>{label(v.status)}</text></box></box>):<text fg={palette.muted}>ยังไม่มีรายการ</text>}</scrollbox>
       {items.length>0&&<Row><Button id={title+"-prev"} label="ก่อนหน้า" height={1} onPress={()=>setSelected(items[Math.max(0,items.findIndex(v=>v.id===selected)-1)].id)}/><Button id={title+"-next"} label="ถัดไป" height={1} onPress={()=>setSelected(items[Math.min(items.length-1,items.findIndex(v=>v.id===selected)+1)].id)}/></Row>}
     </Panel></box>
   }
@@ -293,7 +301,7 @@ function MainWindow({initial}:{initial:Snapshot}){
           <Row><Button id="run-q" label="รันคำขอ" primary disabled={busy||!state.queries.length} onPress={()=>action("query.run")}/><Button id="run-j" label="เริ่มเก็บข้อมูล" primary disabled={busy||!state.jobs.some(j=>j.status==="READY")} onPress={()=>action("job.run")}/><Button id="resume" label="ทำต่อ" disabled={busy||!ready.some(v=>v.id===selected)} onPress={()=>{if(selected)action("collection.resume",{item_id:selected})}}/><Button id="plan" label="เตรียมแผน" disabled={busy||!pending.length} onPress={()=>action("job.prepare")}/></Row>
           <text fg={palette.muted}>เลือก: {chosen?.id??"—"}</text><Row><Button id="edit" label="แก้ไข" disabled={busy||!isJob} onPress={()=>action("system.open_designer",{mode:"job",job_id:selected})}/><Button id="remove" label="ลบ" danger disabled={busy||!chosen} onPress={()=>manage("remove")}/><Button id="up" label="เลื่อนขึ้น" disabled={busy||!chosen} onPress={()=>manage("up")}/><Button id="down" label="เลื่อนลง" disabled={busy||!chosen} onPress={()=>manage("down")}/></Row>
         </Panel>
-        <Panel title="03 / บันทึกกิจกรรม"><scrollbox height={Math.max(3,Math.min(12,layout.height-36))}>{logs.slice(-100).map((v,i)=><text key={i} fg={palette.muted}>{v}</text>)}</scrollbox></Panel>
+        <Panel title="03 / บันทึกกิจกรรม"><scrollbox stickyScroll stickyStart="bottom" height={Math.max(3,Math.min(16,layout.height-36))}>{logs.map((v,i)=><text key={i} fg={palette.muted}>{v}</text>)}</scrollbox></Panel>
       </box>
     </scrollbox>
     {confirm&&<ConfirmPanel confirm={confirm} onCancel={()=>setConfirm(null)}/>}
@@ -306,9 +314,11 @@ function MainWindow({initial}:{initial:Snapshot}){
 function QueryDesigner({initial}:{initial:Snapshot}){
   const layout=useLayout(),cmd=useCommand();const [draft,setDraft]=useState<Draft|null>(null),[fields,setFields]=useState<Field[]>([]),[page,setPage]=useState<FieldPage|null>(null),[revision,setRevision]=useState(""),[search,setSearch]=useState(""),[filter,setFilter]=useState("all"),[groups,setGroups]=useState<Set<string>>(new Set()),[highlight,setHighlight]=useState<string|null>(null),[axisSelected,setAxisSelected]=useState<{axis:"rows"|"columns"|"measures";id:string}|null>(null),[preview,setPreview]=useState(""),[notice,setNotice]=useState(""),[confirm,setConfirm]=useState<Confirm|null>(null),[tab,setTab]=useState("fields"),[op,setOp]=useState(initial.operation);
   const drafts=useRef(new Map<string,Draft>()),generation=useRef(0),current=useRef<Draft|null>(null);
+  const [loading,setLoading]=useState(false);
   current.current=draft;
   async function load(d:Draft){
     const gen=++generation.current,key=d.category+"/"+d.year_type;
+    setLoading(true);
     let cursor:number|null=0,loaded:Field[]=[],first:FieldPage|null=null;
     try{
       do{
@@ -318,8 +328,8 @@ function QueryDesigner({initial}:{initial:Snapshot}){
         first??=r;loaded.push(...r.fields);cursor=r.next_cursor;
       }while(cursor!==null);
       if(gen!==generation.current||!first)return;
-      setFields(loaded);setPage(first);setDraft({...d,catalog_revision:first.catalog_revision});setHighlight(null);setPreview("");setGroups(new Set(loaded.map(f=>f.type+"/"+f.group)));
-    }catch(e){cmd.setError(String(e))}
+      setFields(loaded);setPage(first);setDraft({...d,catalog_revision:first.catalog_revision});setHighlight(null);setPreview("");setGroups(new Set(loaded.map(f=>f.type+"/"+f.group+"/"+f.folder)));
+    }catch(e){if(gen===generation.current)cmd.setError(String(e))}finally{if(gen===generation.current)setLoading(false)}
   }
   useEffect(()=>{void bridge.command<{draft:Draft;revision:string}>("query.initialize").then(r=>{setRevision(r.revision);void load({...r.draft,workers:String(r.draft.workers),x_chunk:String(r.draft.x_chunk),y_chunk:String(r.draft.y_chunk)})}).catch(e=>cmd.setError(String(e)))},[]);
   useEffect(()=>bridge.subscribe(m=>{if(m.name.startsWith("operation."))setOp(m.payload as Operation);if(m.name==="catalog.fields_changed"&&current.current&&(m.payload as {cube:string}).cube===current.current.category+"/"+current.current.year_type)void load(current.current)}),[]);
@@ -328,16 +338,16 @@ function QueryDesigner({initial}:{initial:Snapshot}){
   const categories=[...new Map(initial.overview.cubes.map(c=>[c.category,c.category_label])).entries()];
   const update=(patch:Partial<Draft>)=>{setDraft(old=>old?{...old,...patch}:old);setPreview("")};
   const switchCube=(code:string,kind:string)=>{
-    if(op.busy)return;
+    if(op.busy||loading)return;
     drafts.current.set(cube,d);
     const key=code+"/"+kind;
     void load(drafts.current.get(key)??{...d,category:code,year_type:kind,rows:[],columns:[],measures:[]});
   };
   const visible=fields.filter(f=>(filter==="all"||filter==="ready"&&f.selectable||filter==="unverified"&&f.status==="UNVERIFIED"||filter==="unsupported"&&f.status==="UNSUPPORTED")&&[f.caption,f.group,f.folder,f.mdx].some(v=>String(v??"").toLocaleLowerCase().includes(search.toLocaleLowerCase())));
   const grouped=new Map<string,Field[]>();
-  for(const f of visible){const k=f.type+"/"+f.group;grouped.set(k,[...(grouped.get(k)??[]),f])}
+  for(const f of visible){const k=f.type+"/"+f.group+"/"+f.folder;const group=grouped.get(k);if(group)group.push(f);else grouped.set(k,[f])}
   const add=(axis:"rows"|"columns"|"measures")=>{
-    if(!selected?.selectable)return;
+    if(loading||op.busy||!selected?.selectable)return;
     if((axis==="measures")!==(selected.type==="MEASURE"))return;
     const all={rows:[...d.rows],columns:[...d.columns],measures:[...d.measures]};
     const same=(id:string)=>fields.find(f=>f.id===id)?.mapping_key===selected.mapping_key;
@@ -356,15 +366,15 @@ function QueryDesigner({initial}:{initial:Snapshot}){
   };
   const previewQuery=()=>void cmd.run<{mdx:string}>("query.preview",{draft:d}).then(v=>{if(v){setPreview(v.mdx);setTab("preview")}});
   const apply=(confirmation?:string)=>void cmd.run<{query_id:string;revision:string;worker_allocations:number}>("query.apply",{draft:d,revision,confirmation},async e=>{if(e.failure.details?.confirmation){setConfirm({message:e.message,action:()=>apply(e.failure.details?.confirmation)});return}throw e}).then(v=>{if(v){setRevision(v.revision);setNotice("บันทึก "+v.query_id+" | "+v.worker_allocations+" ตัวทำงาน")}});
-  const explorer=<Panel title={"รายการฟิลด์ — "+visible.length}><InputField id="search" caption="ค้นหา" value={search} onChange={setSearch}/><Row>{[["all","ทั้งหมด"],["ready","พร้อม"],["unverified","ยังไม่ตรวจ"],["unsupported","ไม่รองรับ"]].map(([k,t])=><Button key={k} id={"filter-"+k} label={t} selected={filter===k} height={1} onPress={()=>setFilter(k)}/>)}</Row>
+  const explorer=<Panel title={"รายการฟิลด์ — "+visible.length+(loading?" | กำลังโหลด":"")}><InputField id="search" caption="ค้นหา" value={search} onChange={setSearch}/><Row>{[["all","ทั้งหมด"],["ready","พร้อม"],["unverified","ยังไม่ตรวจ"],["unsupported","ไม่รองรับ"]].map(([k,t])=><Button key={k} id={"filter-"+k} label={t} selected={filter===k} height={1} onPress={()=>setFilter(k)}/>)}</Row>
     <scrollbox flexGrow={1} minHeight={3} height={layout.compact?Math.max(6,layout.height-15):undefined}>
-      {[...grouped].map(([k,items])=><box key={k} flexDirection="column"><box backgroundColor={palette.surface} onMouseDown={()=>setGroups(old=>{const next=new Set(old);next.has(k)?next.delete(k):next.add(k);return next})}><text fg={palette.accent}>{groups.has(k)||search?"▾":"▸"} {k.startsWith("MEASURE")?"ข้อมูล":"มุมมอง"} / {items[0].group}</text></box>
+      {[...grouped].map(([k,items])=><box key={k} flexDirection="column"><box backgroundColor={palette.surface} onMouseDown={()=>setGroups(old=>{const next=new Set(old);next.has(k)?next.delete(k):next.add(k);return next})}><text fg={palette.accent}>{groups.has(k)||search?"▾":"▸"} {k.startsWith("MEASURE")?"ข้อมูล":"มุมมอง"} / {items[0].group}{items[0].folder&&items[0].folder!==items[0].group?" / "+items[0].folder:""}</text></box>
         {(groups.has(k)||search)&&items.map(f=><box key={f.id} paddingLeft={1} backgroundColor={highlight===f.id?palette.selected:palette.bg} onMouseDown={()=>setHighlight(f.id)}><text fg={f.selectable?palette.text:palette.muted}>{f.caption} · {label(f.status)}</text></box>)}</box>)}
     </scrollbox>
     <Row><Button id="field-prev" label="ก่อนหน้า" height={1} onPress={()=>setHighlight(visible[Math.max(0,visible.findIndex(f=>f.id===highlight)-1)]?.id??null)}/><Button id="field-next" label="ถัดไป" height={1} onPress={()=>setHighlight(visible[Math.min(visible.length-1,visible.findIndex(f=>f.id===highlight)+1)]?.id??null)}/></Row>
     {selected&&<text fg={palette.muted}>{selected.caption} | {label(selected.status)} {selected.mapping_reason??""}</text>}
     <Row><Button id="add-x" label="เพิ่มแถว" disabled={!selected?.selectable||selected.type!=="DIMENSION"} onPress={()=>add("rows")}/><Button id="add-y" label="เพิ่มคอลัมน์" disabled={!selected?.selectable||selected.type!=="DIMENSION"} onPress={()=>add("columns")}/><Button id="add-v" label="เพิ่มข้อมูล" disabled={!selected?.selectable||selected.type!=="MEASURE"} onPress={()=>add("measures")}/></Row>
-    <Row><Button id="refresh-fields" label="รีเฟรช" disabled={op.busy} onPress={()=>void cmd.run("catalog.refresh",{cube})}/><Button id="verify-field" label="ตรวจสอบฟิลด์" disabled={op.busy||!selected?.selectable} onPress={()=>void cmd.run("catalog.verify_field",{cube,field_id:highlight})}/></Row></Panel>;
+    <Row><Button id="refresh-fields" label="รีเฟรช" disabled={op.busy||loading} onPress={()=>void cmd.run("catalog.refresh",{cube})}/><Button id="verify-field" label="ตรวจสอบฟิลด์" disabled={op.busy||loading||!selected?.selectable} onPress={()=>void cmd.run("catalog.verify_field",{cube,field_id:highlight})}/></Row></Panel>;
   const axes=<box flexDirection="column" flexGrow={1} minHeight={0}>{(["rows","columns","measures"] as const).map((axis,i)=><Panel key={axis} title={["มุมมองแถว","มุมมองคอลัมน์","ข้อมูลที่เก็บ"][i]+" — "+d[axis].length} flex={1}>
     <scrollbox flexGrow={1} minHeight={1} height={layout.compact?3:undefined}>{d[axis].map(id=><box key={id} backgroundColor={axisSelected?.id===id?palette.selected:palette.bg} onMouseDown={()=>setAxisSelected({axis,id})}><text>{fields.find(f=>f.id===id)?.caption??("ฟิลด์เดิมไม่พร้อม: "+id)}</text></box>)}</scrollbox>
     <Row><Button id={axis+"-prev"} label="เลือกก่อน" height={1} onPress={()=>setAxisSelected({axis,id:d[axis][Math.max(0,d[axis].indexOf(axisSelected?.id??"")-1)]??""})}/><Button id={axis+"-next"} label="เลือกถัดไป" height={1} onPress={()=>setAxisSelected({axis,id:d[axis][Math.min(d[axis].length-1,d[axis].indexOf(axisSelected?.id??"")+1)]??""})}/>{["up","down","remove"].map((a,j)=><Button key={a} id={axis+a} label={["ขึ้น","ลง","ลบ"][j]} height={1} onPress={()=>changeAxis(axis,a)}/>)}</Row>
@@ -373,14 +383,14 @@ function QueryDesigner({initial}:{initial:Snapshot}){
   const previewPane=<Panel title="ตัวอย่างคำขอ" flex={1}><scrollbox flexGrow={1} minHeight={2}><text>{preview||"กดดูตัวอย่างเพื่อตรวจสอบคำขอ"}</text></scrollbox></Panel>;
   return <box width="100%" height="100%" backgroundColor={palette.bg} flexDirection="column">
     <Header title="OIC / QUERY DESIGNER"/>
-    <Row>{categories.map(([code,name])=><Button key={code} id={"code-"+code} label={layout.compact?code:name} height={layout.compact?1:3} selected={d.category===code} disabled={op.busy} onPress={()=>switchCube(code,"FY")}/>)}</Row>
-    <Row>{years.map(y=><Button key={y} id={"year-"+y} label={yearLabels[y]} height={layout.compact?1:3} selected={d.year_type===y} disabled={op.busy||initial.overview.cubes.find(c=>c.key===d.category+"/"+y)?.availability==="NOT_AVAILABLE"} onPress={()=>switchCube(d.category,y)}/>)}</Row>
+    <Row>{categories.map(([code,name])=><Button key={code} id={"code-"+code} label={layout.compact?name.replace(/^ประกันภัย\s*/,""):name} height={layout.compact?1:3} selected={d.category===code} disabled={op.busy||loading} onPress={()=>switchCube(code,"FY")}/>)}</Row>
+    <Row>{years.map(y=><Button key={y} id={"year-"+y} label={yearLabels[y]} height={layout.compact?1:3} selected={d.year_type===y} disabled={op.busy||loading||initial.overview.cubes.find(c=>c.key===d.category+"/"+y)?.availability==="NOT_AVAILABLE"} onPress={()=>switchCube(d.category,y)}/>)}</Row>
     <text fg={palette.muted}>{cube} | {page?.availability} | ตรวจสอบแล้ว {fraction(page?.summary.verified,page?.summary.total)}</text>
     {layout.compact?<><Row>{[["fields","ฟิลด์"],["axes","โครงสร้าง"],["config","ตั้งค่า"],["preview","ตัวอย่าง"]].map(([k,t])=><Button key={k} id={"tab-"+k} label={t} height={1} selected={tab===k} onPress={()=>setTab(k)}/>)}</Row><scrollbox flexGrow={1} minHeight={0}>{tab==="fields"?explorer:tab==="axes"?axes:tab==="config"?config:previewPane}</scrollbox></>:<><box flexDirection="row" gap={1} flexGrow={1} minHeight={0}><box flexGrow={38} flexBasis={0} minWidth={0}>{explorer}</box><box flexGrow={36} flexBasis={0} minWidth={0}>{axes}</box>{layout.expanded&&<box flexGrow={26} flexBasis={0} minWidth={0}>{previewPane}</box>}</box>{config}{!layout.expanded&&preview&&<scrollbox height={4}><text>{preview}</text></scrollbox>}</>}
     {confirm&&<ConfirmPanel confirm={confirm} onCancel={()=>setConfirm(null)}/>}
     {cmd.error&&<text fg={palette.warning}>{cmd.error}</text>}{notice&&<text fg={palette.good}>{notice}</text>}
-    {op.busy&&<Row><text>{label(op.progress.state)} {op.progress.cube??""}</text><Button id="query-stop" label="หยุด" height={1} danger onPress={()=>void cmd.run("operation.stop",{operation_id:op.id})}/></Row>}
-    <Row><Button id="preview" label="ดูตัวอย่าง" disabled={cmd.pending||op.busy} onPress={previewQuery}/><Button id="apply" label="เพิ่มคำขอ" primary disabled={cmd.pending||op.busy} onPress={()=>apply()}/><Button id="close" label="ปิด" onPress={()=>void closeApp()}/></Row>
+    {op.busy&&<Row><text>{label(op.progress.state)} {op.progress.cube??""}</text><Button id="query-stop" label="หยุด" height={1} danger onPress={()=>void bridge.command("operation.stop",{operation_id:op.id}).catch(e=>cmd.setError(String(e)))}/></Row>}
+    <Row><Button id="preview" label="ดูตัวอย่าง" disabled={cmd.pending||op.busy||loading} onPress={previewQuery}/><Button id="apply" label="เพิ่มคำขอ" primary disabled={cmd.pending||op.busy||loading} onPress={()=>apply()}/><Button id="close" label="ปิด" onPress={()=>void closeApp()}/></Row>
   </box>
 }
 function JobDesigner(){

@@ -619,7 +619,7 @@ class OICDatabase:
                 self.conn.execute("UPDATE oic_jobs SET scope_json=? WHERE prep=? AND id=?", (canonical(scope),prep,job))
             if replacements is not None:
                 for rid in retire:
-                    cur = self.conn.execute("""UPDATE oic_requests SET status='REPLACED',
+                    cur = self.conn.execute("""UPDATE oic_requests SET status='REPLACED',error='REPLAN: '||coalesce(error,''),
                         owner=NULL,lease=NULL,expires=NULL
                         WHERE prep=? AND id=? AND status IN ('PENDING','RETRY')""", (prep,rid))
                     if cur.rowcount != 1:

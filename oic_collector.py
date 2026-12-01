@@ -2537,6 +2537,12 @@ def launch_terminal_ui(args, return_app: bool = False):
         .job_row { height: 3; }
         .job_row Label { width: 1fr; height: 3; content-align: left middle; }
         .job_row Input { width: 1fr; height: 3; background: #16232e; }
+        #job_config { layout: grid; grid-size: 3; grid-rows: 4; grid-gutter: 0 1; height: 8; }
+        .job_config_field { height: 4; }
+        .job_config_field Label { height: 1; color: #aebdc6; }
+        .job_config_field Input { height: 3; background: #16232e; }
+        .expanded_layout #job_config { grid-size: 5; height: 4; }
+        .narrow_layout #job_config { grid-size: 2; height: 12; }
         .job_row Button { width: 1fr; min-width: 4; margin-right: 1; }
         .scope_row Button { margin-right: 0; border: solid #304352; }
         .scope_row .scope_category { width: 2fr; }
@@ -2545,7 +2551,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         .scope_row Button.scope_missing { color: #dfbf86; }
         .scope_row Button:disabled { background: #20262a; color: #aebdc6; }
         .scope_row Button:focus { border: solid #91d1e3; }
-        #job_designer_summary, #job_designer_error { height: auto; color: #c9b996; }
+        #scope_hint, #job_designer_summary, #job_designer_error { height: auto; color: #c9b996; }
         #job_designer_error { color: #ed9898; }
         #job_actions { height: 3; margin-top: 1; }
         #job_actions Button { width: 1fr; margin-right: 1; }
@@ -2575,11 +2581,12 @@ def launch_terminal_ui(args, return_app: bool = False):
             with Vertical(id="job_workspace"):
                 with Vertical(classes="job_section"):
                     yield Static("01 / การตั้งค่าคำขอ",classes="job_heading")
-                    for key,label in (("workers","จำนวนตัวทำงาน"),("years_per_request","จำนวนปีต่อคำขอ"),
-                                      ("members_per_request","จำนวนสมาชิกต่อคำขอ"),("timeout","เวลารอสูงสุด (วินาที)"),("delay","เวลาหน่วง (วินาที)")):
-                        with Horizontal(classes="job_row"):
-                            yield Label(label)
-                            yield Input(str(self.initial[key]),id="jc_"+key)
+                    with Vertical(id="job_config"):
+                        for key,label in (("workers","จำนวนตัวทำงาน"),("years_per_request","จำนวนปีต่อคำขอ"),
+                                          ("members_per_request","จำนวนสมาชิกต่อคำขอ"),("timeout","เวลารอสูงสุด (วินาที)"),("delay","เวลาหน่วง (วินาที)")):
+                            with Vertical(classes="job_config_field"):
+                                yield Label(label)
+                                yield Input(str(self.initial[key]),id="jc_"+key)
                     yield Static("ข้อมูลที่เก็บ: ทั้งหมดที่สามารถเรียกใช้งานได้")
                 with Vertical(classes="job_section"):
                     yield Static("02 / ขอบเขตการเก็บข้อมูล",classes="job_heading")
@@ -2600,6 +2607,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                                 label="เลือก" if cube in self.available else "ไม่มี" if p.get("availability")=="NOT_AVAILABLE" else "ไม่ทราบ"
                                 yield Button(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available,
                                              classes="scope_missing" if missing else "")
+                    yield Static("กดหัวแถวหรือหัวคอลัมน์เพื่อเลือกทั้งกลุ่ม | * ยังไม่มีแค็ตตาล็อก",id="scope_hint")
                 with Vertical(classes="job_section"):
                     yield Static("03 / สรุปการตั้งค่า",classes="job_heading")
                     yield Static("",id="job_designer_summary",markup=False)
@@ -2642,7 +2650,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 p,c,f=self.catalogs[cube]
                 missing=not (c.get("web_scope_ready") and f)
                 widget.set_class(missing,"scope_missing")
-                widget.label=("เลือกแล้ว" if selected else "ไม่เลือก")+(" / ยังไม่มีรายการ" if missing else "")
+                widget.label=("เลือกแล้ว" if selected else "ไม่เลือก")+(" *" if missing else "")
             for prefix,groups in (("jc_row_",category_labels),("jc_col_",year_labels)):
                 for group,label in groups.items():
                     keys={k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group)}
@@ -2727,7 +2735,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                    "ไม่สามารถเปลี่ยนขอบเขตของแผนที่เตรียมแล้ว กรุณาสร้างงานใหม่",
                    "มีงานที่ใช้การตั้งค่าเดียวกันแล้ว",
                    "กรุณาเลือกแผนงานเดิมที่พร้อมใช้งาน")
-            self.log.error(type(exc).__name__,str(exc))
+            self.log.error(f"{type(exc).__name__}: {exc}")
             message=str(exc) if str(exc) in known else "ไม่สามารถบันทึกหรือใช้แผนงานได้ กรุณาตรวจสอบการตั้งค่าและงานที่กำลังทำงาน"
             self.query_one("#job_designer_error",Static).update(message)
 
@@ -2821,7 +2829,12 @@ def launch_terminal_ui(args, return_app: bool = False):
         .actions Button { width: 1fr; margin-right: 1; }
         .section { height: auto; margin-top: 1; padding: 0 1 1 1;
                    border: solid #304352; background: #101a22; }
-        #catalog_status, #member_status { height: auto; color: #aebdc6; }
+        #data_summary { height: auto; }
+        #catalog_status, #member_status { width: 1fr; height: auto; padding: 0 1; color: #aebdc6; }
+        #catalog_status { border-right: solid #304352; }
+        .narrow_layout #data_summary { layout: vertical; height: auto; }
+        .narrow_layout #catalog_status { border-right: none; }
+        .narrow_layout #catalog_status, .narrow_layout #member_status { width: 1fr; padding: 0; }
         #cube_matrix { height: auto; color: #dce5e9; }
         #job_header { height: 3; align: left middle; }
         #job_header .section_title { width: 1fr; }
@@ -2998,9 +3011,11 @@ def launch_terminal_ui(args, return_app: bool = False):
 
                 with Vertical(classes="section",id="data_panel"):
                     yield Static("02 / CATALOG & MEMBER INVENTORY",classes="section_title")
-                    yield Static("FIELD CATALOG / Local caches",id="catalog_status")
-                    yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
+                    with Horizontal(id="data_summary"):
+                        yield Static("FIELD CATALOG / Local caches",id="catalog_status")
+                        yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
                     yield Static("",id="cube_matrix",markup=False)
+                    yield Static("ฟิลด์: ตรวจสอบแล้ว / ทั้งหมด | มุมมอง: เก็บสมาชิกครบ / ทั้งหมด",classes="input_hint")
                     with Horizontal(classes="actions"):
                         yield Button("REFRESH CATALOG",id="refresh_all_catalogs")
                         yield Button("VERIFY FIELDS",id="export_verified_catalog")
@@ -5573,6 +5588,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     profile,catalog,_=self.catalog_snapshot.get(key,({}, {}, []))
                     status=profile.get("availability","UNKNOWN")
                     self.catalog_statuses[key]=status
+                    available+=status=="AVAILABLE"
                     inventory=snapshot.get("cubes",{}).get(key,{})
                     if status=="NOT_AVAILABLE":
                         cells.append(Text("ไม่มี",style="#8599a5"))
@@ -5581,7 +5597,6 @@ def launch_terminal_ui(args, return_app: bool = False):
                         cells.append(Text("ยังไม่มีแค็ตตาล็อก" if status=="AVAILABLE" else "ไม่ทราบสถานะ",style="#dfbf86"))
                         continue
                     summary=catalog_verification_summary(catalog)
-                    available+=status=="AVAILABLE"
                     views+=catalog.get("view_count",0)
                     measures+=catalog.get("data_count",0)
                     for k in totals:
@@ -5606,16 +5621,15 @@ def launch_terminal_ui(args, return_app: bool = False):
                 matrix.add_row(category_labels.get(code,code),*cells)
             coverage=100*totals["verified"]/totals["total"] if totals["total"] else 0
             self.query_one("#catalog_status",Static).update(Text(
-                f"GETSTRUCTURE | CUBES {available}/{len(QUERY_PROFILES)*len(CUBE_TYPES)} | FIELDS {totals['total']:,} | "
-                f"VERIFIED {totals['verified']:,} ({coverage:.2f}%) | MAPPED {totals['mapped']:,} | "
-                f"UNVERIFIED {totals['unverified']:,} | UNSUPPORTED {totals['unsupported']:,}\n"
-                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,} | ฟิลด์ = ตรวจสอบแล้ว / ทั้งหมด; มุมมอง = เก็บสมาชิกครบ / ทั้งหมด"))
+                f"FIELD CATALOG / GETSTRUCTURE\nCUBES {available}/{len(QUERY_PROFILES)*len(CUBE_TYPES)} | FIELDS {totals['total']:,} | VERIFIED {totals['verified']:,} ({coverage:.2f}%)\n"
+                f"MAPPED {totals['mapped']:,} | UNVERIFIED {totals['unverified']:,} | UNSUPPORTED {totals['unsupported']:,}\n"
+                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,}"))
             if snapshot.get("error"):
                 member_text="MEMBER INVENTORY / SUMMARY UNAVAILABLE | "+str(snapshot["error"])
             else:
                 source="LOCAL" if snapshot.get("prep") else "MULTI-PREPARATION" if any(c.get("source_preparation") for c in snapshot.get("cubes",{}).values()) else "NOT PREPARED"
-                member_text=(f"MEMBERS {saved:,} / {expected:,} COUNTED | HIERARCHIES {done}/{hierarchies} | COUNTS {counted}/{hierarchies} | "
-                             f"PARTIAL {partial} | FAILED {failed} | READY CUBES {ready}/{available} | {source}\n"
+                member_text=(f"MEMBER INVENTORY / {source}\nMEMBERS {saved:,} / {expected:,} COUNTED | HIERARCHIES {done}/{hierarchies}\n"
+                             f"COUNTS {counted}/{hierarchies} | PARTIAL {partial} | FAILED {failed} | READY CUBES {ready}/{available}\n"
                              f"UNRESOLVED VIEWS {unresolved_views:,} | MEASURES {unresolved_measures:,}")
             self.query_one("#member_status",Static).update(Text(member_text))
             self.query_one("#cube_matrix",Static).update(matrix)
@@ -6121,7 +6135,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         .narrow_layout #designer_header Select, .narrow_layout #designer_status { width: 1fr; }
         .narrow_layout #designer_add_controls { layout: grid; grid-size: 3; grid-rows: 3; height: 6; }
         .narrow_layout #designer_footer { layout: grid; grid-size: 2; grid-rows: 3; height: 9; }
-        .narrow_layout #designer_settings { height: auto; layout: grid; grid-size: 2; grid-rows: 3; }
+        .narrow_layout #designer_settings { height: 9; layout: grid; grid-size: 2; grid-rows: 3; }
 
         Input {
             background: #16232e;

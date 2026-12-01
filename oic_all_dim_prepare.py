@@ -338,8 +338,12 @@ def inventory_checkpoint(conn,prep,cube,hierarchy):
         return {"status":"PENDING","saved":0,"expected":None,"error":None}
     status,raw=row
     state=json.loads(raw)
-    saved=conn.execute("SELECT count(*) FROM oic_members WHERE prep=? AND cube=? AND hierarchy=?",
-                       (prep,cube,hierarchy)).fetchone()[0]
+    # Discovery commits next_offset atomically with validated, unique member rows.
+    # Avoid recounting an ever-growing table after every online page.
+    saved=state.get("next_offset",state.get("discovered_cardinality"))
+    if saved is None:
+        saved=conn.execute("SELECT count(*) FROM oic_members WHERE prep=? AND cube=? AND hierarchy=?",
+                           (prep,cube,hierarchy)).fetchone()[0]
     expected=state.get("expected_count")
     if expected is None and status in ("COMPLETE","EMPTY"):
         expected=saved
@@ -820,7 +824,7 @@ def compatible_inventory(conn,catalogs,require_complete=True):
             dims,_=classify_fields(catalogs[cube][2])
             existing={r[0] for r in conn.execute("SELECT hierarchy FROM oic_dimensions WHERE prep=? AND cube=?",(prep,cube))}
             checkpoints={h:inventory_checkpoint(conn,prep,cube,h) for h in dims if h in existing}
-            complete=sum(v["status"] in ("COMPLETE","EMPTY") for v in checkpoints.values())
+            complete=sum(v["status"] in ("COMPLETE","EMPTY") and v["expected"]==v["saved"] for v in checkpoints.values())
             ready=complete==len(dims)
             if require_complete and not ready:
                 continue
@@ -924,7 +928,7 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
             has_raw=(bool(r["response_path"]) or
                      any(folder.glob(r["payload_hash"][:16]+".*.xml")) or
                      any(legacy.glob(r["payload_hash"]+".*.xml")))
-            if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw or r["timeout"]>old_timeout:
+            if r["status"] in ("COMMITTED","EMPTY","FAILED") or has_raw or r["timeout"]>old_timeout or (r["timeout"]>=120 and str(r["error"] or "").startswith("RESPONSE_TIMEOUT")):
                 fixed.append(part)
             else:
                 retiring.add(r["id"])
@@ -950,19 +954,19 @@ def replan_remaining_requests(db,prep,settings,output,emit=None):
         member_positions={v:i for i,v in enumerate(scope["members"])}
         year_positions={v:i for i,v in enumerate(scope["years"])}
         for index,part in enumerate(pending,1):
-                part.update(request_index=index,request_total=len(pending),
-                    member_offset=member_positions[part["members"][0]],year_offset=year_positions[part["years"][0]])
-                final_scopes.append(part)
-                record=request_record(prep,job,cube,profile,part,settings["timeout"])
-                existing=db.get_request(record["id"])
-                if existing and record["id"] in retiring:
-                    # Exact same pending scope: retain ID and attempts.
-                    retiring.remove(record["id"])
-                    continue
-                if existing:
-                    # Never revive a replaced parent with historical split children.
-                    record=request_record(prep,job,cube,profile,dict(part,replan_generation=generation),settings["timeout"])
-                replacements.append(record)
+            part.update(request_index=index,request_total=len(pending),
+                member_offset=member_positions[part["members"][0]],year_offset=year_positions[part["years"][0]])
+            final_scopes.append(part)
+            record=request_record(prep,job,cube,profile,part,settings["timeout"])
+            existing=db.get_request(record["id"])
+            if existing and record["id"] in retiring:
+                # Exact same pending scope: retain ID and attempts.
+                retiring.remove(record["id"])
+                continue
+            if existing:
+                # Never revive a replaced parent with historical split children.
+                record=request_record(prep,job,cube,profile,dict(part,replan_generation=generation),settings["timeout"])
+            replacements.append(record)
         validate_request_partition(scope,final_scopes)
         retire.extend(sorted(retiring))
     return replacements,retire
@@ -976,9 +980,13 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
     current=db.get_preparation(prep_id) if prep_id else None
     if prep_id and not current:
         raise ValueError("Saved preparation does not exist")
-    if current and current["status"]=="STALE":
+    visited=set()
+    while current and current["status"]=="STALE":
+        if current["id"] in visited:
+            raise ValueError("Invalid preparation recovery chain")
+        visited.add(current["id"])
         successors=[dict(r) for r in db.conn.execute("""SELECT * FROM oic_preparations
-            WHERE status IN ('READY','PREPARING') AND json_extract(summary_json,'$.supersedes')=?""",(prep_id,))]
+            WHERE json_extract(summary_json,'$.supersedes')=?""",(current["id"],))]
         if len(successors)!=1:
             raise ValueError("Stale preparation requires explicit recovery")
         current=successors[0]
@@ -1035,8 +1043,11 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
         raise RuntimeError("Duplicate interrupted dimension jobs; review preparation")
     next_index=max((v[1]["job_index"] for v in stored_jobs.values()),default=0)
     new_jobs=[]
+    unresolved=0
     for cube,(profile,catalog,fields) in selected.items():
+        emit_event(emit,"phase",phase="LOCAL_PLAN",cube=cube,detail="Reading saved member inventory")
         dimensions,measures=classify_fields(fields)
+        unresolved+=sum(f.get("mdx") not in (dimensions if f["type"]=="DIMENSION" else measures) for f in fields)
         profile=dict(profile,year=resolve_year_hierarchy(profile,dimensions))
         inventory={h:db.inventory(prep,cube,h) for h in dimensions}
         if any(v is None for v in inventory.values()):
@@ -1071,7 +1082,7 @@ def prepare_job(db,catalogs,settings,job_id,prep_id,output,log,emit):
              "jobs":len(jobs),"cube_details":cube_summary,"available_cubes":len(selected),
              "catalog_fields":sum(len(v[2]) for v in selected.values()),
              "discovered_members":sum(v["members"] for v in cube_summary.values()),"errors":[],
-             "unresolved_fields":sum(sum(f.get("mdx") not in (classify_fields(fields)[0] if f["type"]=="DIMENSION" else classify_fields(fields)[1]) for f in fields) for _,_,fields in selected.values())}
+             "unresolved_fields":unresolved}
     previous=json.loads(current["summary_json"] or "{}")
     if previous.get("supersedes"):
         summary["supersedes"]=previous["supersedes"]

@@ -2470,7 +2470,7 @@ def _shared_all_collection_worker(self,jobs,catalogs):
             try:
                 db.initialize_schema()
                 recover_old_runs(db)
-                latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                latest={j["job_id"]:j for j in read_applied_jobs(getattr(self,"job_path",JOB_LIST_PATH))["jobs"]}
                 if any(latest.get(job["job_id"])!=job for job in jobs):
                     raise RuntimeError("Job queue changed; start again")
                 for index,job in enumerate(jobs,1):
@@ -2518,7 +2518,7 @@ def _shared_prepare_pending_jobs_worker(self,pending,catalogs):
             try:
                 db.initialize_schema()
                 recover_old_runs(db)
-                latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                latest={j["job_id"]:j for j in read_applied_jobs(getattr(self,"job_path",JOB_LIST_PATH))["jobs"]}
                 if any(latest.get(job["job_id"])!=job for job in pending):
                     raise RuntimeError("Pending job queue changed; start JOB PLAN again")
                 for job in pending:
@@ -2529,14 +2529,14 @@ def _shared_prepare_pending_jobs_worker(self,pending,catalogs):
                     self.call_from_thread(self.job_operation_started,jid,"PREPARING")
                     summary={}
                     def persist(**changes):
-                        with applied_list_write_lock(JOB_LIST_PATH):
-                            data=read_applied_jobs()
+                        with applied_list_write_lock(getattr(self,"job_path",JOB_LIST_PATH)):
+                            data=read_applied_jobs(getattr(self,"job_path",JOB_LIST_PATH))
                             item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
                             if not item or item["config"]!=job["config"] or item["status"]!="PENDING":
                                 raise RuntimeError(f"{jid} changed during preparation")
                             item.update(changes)
                             item["updated_at"]=datetime.now(timezone.utc).isoformat()
-                            save_applied_jobs(JOB_LIST_PATH,data)
+                            save_applied_jobs(getattr(self,"job_path",JOB_LIST_PATH),data)
                     def progress(event,**data):
                         if event=="preparation_created":
                             persist(preparation_id=data["preparation_id"],error=None)
@@ -2706,12 +2706,16 @@ def ui_digest(value):
 
 def ui_safe_text(value):
     text=str(value)
-    env=read_env()
+    try:
+        env=read_env()
+    except OSError:
+        env={}
     for key in ("OIC_BEARER_TOKEN","OIC_COOKIE","USER","PASSWORD"):
         secret=env.get(key)
         if secret and len(secret)>=4:
             text=text.replace(secret,"[redacted]")
     text=re.sub(r"(?i)Bearer\s+[A-Za-z0-9_.+/=-]+","Bearer [redacted]",text)
+    text=re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+","[redacted JWT]",text)
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]"," ",text)[:2000]
 
 
@@ -2797,6 +2801,7 @@ class OICBackend:
         self.confirmations={}
         self.last_progress=0
         self.last_validation=0
+        self.external=None
 
     def info(self,message,*unused):
         self.emit("activity.append",{"message":ui_safe_text(message)})
@@ -2828,14 +2833,18 @@ class OICBackend:
         from oic_all_dim_prepare import load_all_catalogs,inventory_summary
         import sqlite3
         self.catalog_snapshot=load_all_catalogs()
+        if self.mode!="main":
+            return self.overview()
         path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
         try:
             if path.is_file():
-                with sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2) as conn:
+                conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+                try:
                     conn.row_factory=sqlite3.Row
                     conn.execute("BEGIN")
                     inv=inventory_summary(conn,self.catalog_snapshot)
-                conn.close()
+                finally:
+                    conn.close()
             else:
                 inv=inventory_summary(None,self.catalog_snapshot)
             self.member_inventory=inv
@@ -2867,14 +2876,20 @@ class OICBackend:
         return dict(cubes=rows,inventory_error=self.member_inventory.get("error"))
 
     def lists(self):
+        qr=ui_revision(self.query_path)
+        jr=ui_revision(self.job_path)
         q,_=read_applied_queries(self.query_path)
         j=read_applied_jobs(self.job_path)
+        if qr!=ui_revision(self.query_path) or jr!=ui_revision(self.job_path):
+            raise UIError("STALE_REVISION","Saved lists changed during read; retry")
         states=job_statuses(j["jobs"]) if self.mode=="main" else {}
         return dict(queries=[dict(id=x["query_id"],config=x["query"]) for x in q["queries"]],
-            jobs=[dict(x,id=x["job_id"],live_status=states.get(x["job_id"],x["status"])) for x in j["jobs"]],
-            query_revision=ui_revision(self.query_path),job_revision=ui_revision(self.job_path))
+            jobs=[dict(x,id=x["job_id"],live_status=states.get(x["job_id"],x["status"]),error=ui_safe_text(x["error"]) if x.get("error") else None) for x in j["jobs"]],
+            query_revision=qr,job_revision=jr)
 
     def operation(self):
+        if not self.operation_id and self.external:
+            return dict(id=None,kind="EXTERNAL_COLLECTION",progress=self.external,busy=True,last_result=self.result,can_force_stop=False)
         return dict(id=self.operation_id,kind=self.operation_kind,progress=self.progress,
                     busy=bool(self.operation_id),last_result=self.result,
                     can_force_stop=bool(self.active_run))
@@ -2882,10 +2897,57 @@ class OICBackend:
     def snapshot(self):
         return dict(auth=self.auth(),overview=self.overview(),**self.lists(),operation=self.operation())
 
+    def external_activity(self):
+        import sqlite3
+        from oic_all_dim import process_alive,collection_snapshot,DB_PATH
+        if DB_PATH.is_file():
+            conn=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+            conn.row_factory=sqlite3.Row
+            try:
+                exists=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oic_runs'").fetchone()
+                if exists:
+                    for run in conn.execute("SELECT * FROM oic_runs WHERE state='RUNNING'"):
+                        alive=process_alive(run["supervisor_pid"],run["supervisor_created"])
+                        if not alive:
+                            alive=any(process_alive(w["pid"],w["created"]) for w in conn.execute("SELECT * FROM oic_workers WHERE run=?",(run["id"],)))
+                        if alive:
+                            snap=collection_snapshot(conn,run["id"])
+                            t=snap["totals"]
+                            return dict(state="STOPPING" if run["stop"] else "RUNNING",message="Existing collection belongs to another process; stop it there.",
+                                cells_covered=t["covered"],cells_planned=t["planned"],jobs_done=t["jobs_done"],jobs_total=t["jobs"],
+                                failed=t["failed"],splits=t["splits"],requests_running=t["running"],workers=run["workers"])
+            finally:
+                conn.close()
+        try:
+            self.assert_no_external_batch()
+        except UIError:
+            return dict(state="RUNNING",message="Existing custom query batch belongs to another process; stop it there.")
+        return None
+
+    def adopt_legacy(self):
+        if self.mode!="main" or self.job_path.exists():
+            return
+        from oic_all_dim import supervisor_lock
+        try:
+            with supervisor_lock(),applied_list_write_lock(self.job_path):
+                if self.job_path.exists():
+                    return
+                self.assert_no_external_batch()
+                data=read_applied_jobs(self.job_path)
+                candidates=legacy_plan_candidates(self.catalog_snapshot,data["jobs"])
+                if len(candidates)==1:
+                    prep,config,original=candidates[0]
+                    jid=adopt_job_reference(data,prep,config,original)
+                    save_applied_jobs(self.job_path,data)
+                    self.info(f"Existing preparation adopted as {jid}; checkpoint retained")
+        except Exception as exc:
+            self.info("Existing plan not adopted: "+ui_safe_text(exc))
+
     def assert_idle(self):
-        if self.operation_id:
+        if self.shutdown_event.is_set() or self.operation_id or (self.operation_thread and self.operation_thread.is_alive()):
             raise UIError("BUSY","An operation is active")
-        self.assert_no_external_batch()
+        if self.external_activity():
+            raise UIError("BUSY","An existing collection is active in another process")
 
     def assert_no_external_batch(self):
         import psutil
@@ -2919,15 +2981,17 @@ class OICBackend:
                     self.result={"state":"STOPPED" if self.stop_event.is_set() else "FAILED","error":ui_safe_text(exc)}
                 finally:
                     with self.lock:
-                        self.operation_id=None
-                        self.operation_kind="NONE"
                         self.active_job_id=None
-                        self.emit("operation.finished",self.operation())
                     try:
                         self.emit("catalog.updated",self.reload_catalogs())
                         self.emit("job.list_changed",self.lists())
                     except Exception as exc:
                         self.info(exc)
+                    finally:
+                        with self.lock:
+                            self.operation_id=None
+                            self.operation_kind="NONE"
+                            self.emit("operation.finished",self.operation())
             self.operation_thread=threading.Thread(target=run,name="oic-"+kind,daemon=False)
             self.operation_thread.start()
             return {"operation_id":oid,"kind":kind,"phase":"STARTING"}
@@ -2962,6 +3026,8 @@ class OICBackend:
         states=[v[1] for v in outcomes]
         state="STOPPING" if "STOPPING" in states else "FAILED" if error else "STOPPED" if self.stop_event.is_set() else "COMPLETED" if len(states)==total and all(v=="COMPLETED" for v in states) else "PARTIAL"
         self.result=dict(state=state,outcomes=outcomes,total=total,error=ui_safe_text(error) if error else None)
+        if state=="STOPPING":
+            self.external=self.external_activity()
 
     def prepare_progress(self,event,data):
         # Never forward auth_credentials or raw engine payloads.
@@ -3087,22 +3153,23 @@ class OICBackend:
             raise UIError("STALE_REVISION","Saved list changed; reload before applying")
 
     def confirm(self,key,identity,token,message,details):
-        if token and self.confirmations.pop(token,None)==(key,identity):
+        saved=self.confirmations.pop(token,None) if token else None
+        if saved and saved[:2]==(key,identity) and time.monotonic()<=saved[2]:
             return
         nonce=uuid.uuid4().hex
         self.confirmations.clear()
-        self.confirmations[nonce]=(key,identity)
+        self.confirmations[nonce]=(key,identity,time.monotonic()+(8 if key=="CONFIRM_FORCE_STOP" else 120))
         raise UIError(key,message,{**details,"confirmation":nonce})
 
     def apply_query(self,p):
         from oic_parallel_collector import build_selected_task_plan
         from oic_all_dim import supervisor_lock
-        config=ui_query_config(p["draft"])
-        fingerprint=applied_query_identity(config)
         self.assert_idle()
         with supervisor_lock(),applied_list_write_lock(self.query_path):
             self.assert_no_external_batch()
             self.check_revision(self.query_path,p["revision"])
+            config=ui_query_config(p["draft"])
+            fingerprint=applied_query_identity(config)
             doc,legacy=read_applied_queries(self.query_path)
             duplicate=next((q for q in doc["queries"] if applied_query_identity(q["query"])==fingerprint),None)
             if duplicate:
@@ -3137,11 +3204,13 @@ class OICBackend:
 
     def apply_job(self,p):
         from oic_all_dim import supervisor_lock
-        config=ui_job_config(p["config"],self.catalog_snapshot)
+        from oic_all_dim_prepare import load_all_catalogs
         self.assert_idle()
         with supervisor_lock(),applied_list_write_lock(self.job_path):
             self.assert_no_external_batch()
             self.check_revision(self.job_path,p["revision"])
+            self.catalog_snapshot=load_all_catalogs()
+            config=ui_job_config(p["config"],self.catalog_snapshot)
             doc=read_applied_jobs(self.job_path)
             jid=p.get("edit_id")
             old=next((j for j in doc["jobs"] if j["job_id"]==jid),None)
@@ -3337,7 +3406,9 @@ class OICBackend:
         if name in ("auth.get_status","auth.reload"):
             return self.auth()
         if name=="auth.save":
-            return self.save_credentials(p)
+            result=self.save_credentials(p)
+            self.last_validation=0
+            return result
         if name=="auth.auto":
             if self.operation_id and self.operation_kind not in ("JOB_PLAN","CATALOG_EXPORT") and auth_status().get("state") in ("WAITING_AUTH","AUTH_RETRY_WAIT") and not self.stop_event.is_set():
                 AUTH_RETRY_PATH.touch()
@@ -3420,13 +3491,21 @@ class OICBackend:
                 if auth!=self.last_auth:
                     self.last_auth=auth
                     self.emit("auth.updated",auth)
+                    if auth.get("auth",{}).get("state")!=getattr(self,"last_auth_state",None):
+                        self.last_auth_state=auth["auth"]["state"]
+                        self.info("AUTH | "+self.last_auth_state)
+                if self.mode=="main" and not self.operation_id:
+                    external=self.external_activity()
+                    if external!=self.external:
+                        self.external=external
+                        self.emit("operation.progress",self.operation())
                 if self.mode=="main" and time.monotonic()-self.last_job_poll>=4:
                     self.last_job_poll=time.monotonic()
                     lists=self.lists()
                     if lists!=self.last_lists:
                         self.last_lists=lists
                         self.emit("job.list_changed",lists)
-                if self.mode=="main" and not self.operation_id and time.monotonic()-self.last_validation>=SESSION_RECHECK_SECONDS:
+                if self.mode=="main" and not self.operation_id and not self.external and time.monotonic()-self.last_validation>=SESSION_RECHECK_SECONDS:
                     self.last_validation=time.monotonic()
                     try:
                         self.start_operation("AUTH",self.validate_auth)
@@ -3448,7 +3527,6 @@ class OICBackend:
 def run_ui_backend(args):
     # Duplicate the pipe before redirecting ordinary engine output. Native and
     # inherited subprocess stdout must never corrupt the protocol.
-    import contextlib
     protocol=os.fdopen(os.dup(sys.stdout.fileno()),"w",encoding="utf-8",buffering=1)
     null=os.open(os.devnull,os.O_WRONLY)
     os.dup2(null,sys.stdout.fileno())
@@ -3466,12 +3544,20 @@ def run_ui_backend(args):
         nonlocal sequence
         with write_lock:
             sequence+=1
-            write(dict(version=1,type="event",name=name,payload=payload,sequence=sequence,timestamp=time.time()))
+            try:
+                write(dict(version=1,type="event",name=name,payload=payload,sequence=sequence,timestamp=time.time()))
+            except (BrokenPipeError,OSError):
+                # Frontend disappeared: stop owned work, never fail a committed request because of UI telemetry.
+                backend.shutdown_event.set()
+                backend.stop_event.set()
     backend=OICBackend(args,emit)
     lock_path=BASE_DIR/"output"/("opentui-main.instance" if backend.mode=="main" else "opentui-"+backend.mode+".instance")
     try:
         with applied_list_write_lock(lock_path):
             backend.reload_catalogs()
+            backend.adopt_legacy()
+            if backend.mode=="main":
+                backend.external=backend.external_activity()
             emit("system.ready",{"mode":backend.mode})
             poller=threading.Thread(target=backend.poll,daemon=True)
             poller.start()
@@ -8049,7 +8135,7 @@ def main() -> int:
     parser.add_argument("--jobs-file",default=str(JOB_LIST_PATH))
     parser.add_argument("--edit-job")
     parser.add_argument("--designer", action="store_true",
-                        help="Open the dedicated Textual query designer")
+                        help="Open the dedicated query designer")
     parser.add_argument("--selection-file", type=str, default="output/applied_queries.json")
     parser.add_argument("--category", choices=list(PROFILES), default="MV")
 

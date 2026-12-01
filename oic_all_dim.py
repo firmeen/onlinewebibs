@@ -1671,11 +1671,11 @@ def handle_request_failure(db, client, r, exc, rid, probe=False, late_reset=Fals
             else:
                 db.fail(r, message, "FAILED")
 
-        elif kind == "RESPONSE_TIMEOUT" and r["timeout"] < 600:
-            # Minimum request scope: retry once with a 10-minute timeout.
+        elif kind == "RESPONSE_TIMEOUT" and r["timeout"] < 120:
+            # Minimum request scope: retry once with a 2-minute timeout.
             # Preserve request ID, MDX, payload, scope and checkpoint.
             previous_timeout = r["timeout"]
-            extended_timeout = 600
+            extended_timeout = 120
             retry_delay = 2
 
             with db.transaction():

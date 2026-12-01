@@ -2352,6 +2352,43 @@ def next_job_id(data):
     return jid
 
 
+def legacy_plan_candidates(catalogs,jobs):
+    import sqlite3
+    from oic_all_dim_prepare import normalize_settings,inventory_fingerprint
+    path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+    if not path.is_file():
+        return []
+    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    try:
+        used={j.get("preparation_id") for j in jobs}
+        result=[]
+        for pid,raw in conn.execute("""SELECT id,summary_json FROM oic_preparations WHERE status='READY'
+            AND catalog_hash=? AND json_extract(summary_json,'$.job_id') IS NULL
+            AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
+            AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)
+            ORDER BY created_at DESC""",(inventory_fingerprint(catalogs),)):
+            if pid in used:
+                continue
+            config=normalize_settings(json.loads(raw)["plan_settings"])
+            config["scope"]=[k for k in catalogs if conn.execute(
+                "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(pid,k)).fetchone()]
+            result.append((pid,config))
+        return result
+    finally:
+        conn.close()
+
+
+def adopt_job_reference(data,prep,config):
+    if any(j.get("preparation_id")==prep or job_config_identity(j["config"])==job_config_identity(config)
+           for j in data["jobs"]):
+        raise ValueError("Plan or configuration already exists in job list")
+    now=datetime.now(timezone.utc).isoformat()
+    jid=next_job_id(data)
+    data["jobs"].append(dict(job_id=jid,config=config,status="READY",preparation_id=prep,
+        created_at=now,updated_at=now,error=None))
+    return jid
+
+
 def job_statuses(jobs):
     import sqlite3
     path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
@@ -2445,13 +2482,14 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.edit_id=args.edit_job
             self.catalogs=load_all_catalogs()
             self.available=[k for k,(p,c,f) in self.catalogs.items()
-                            if p["availability"]=="AVAILABLE" and c.get("web_scope_ready") and f]
+                            if p["availability"]=="AVAILABLE"]
             self.defaults=plan_settings()
             self.document=read_applied_jobs(self.path)
             self.original=next((j for j in self.document["jobs"] if j["job_id"]==self.edit_id),None)
             if self.edit_id and not self.original:
                 raise ValueError("Job no longer exists")
             self.initial=self.original["config"] if self.original else self.defaults
+            self.legacy=legacy_plan_candidates(self.catalogs,self.document["jobs"]) if not self.edit_id else []
             self.syncing=False
 
         def compose(self):
@@ -2479,10 +2517,15 @@ def launch_terminal_ui(args, return_app: bool = False):
                         for kind in ("FY","UY","AY"):
                             cube=f"{code}/{kind}"
                             p,c,f=self.catalogs[cube]
-                            label=kind if cube in self.available else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED"
+                            label=kind if cube in self.available and c.get("web_scope_ready") and f else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED"
                             yield Checkbox(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available)
                 yield Static("",id="job_designer_summary")
                 yield Static("",id="job_designer_error")
+                if self.legacy:
+                    with Horizontal(classes="job_row"):
+                        yield Select([(f"{pid[:12]} | W:{c['workers']} X:{c['members_per_request']} | {len(c['scope'])} cubes",pid)
+                                      for pid,c in self.legacy],prompt="Existing preparation",id="jc_legacy")
+                        yield Button("ADOPT PLAN",id="jc_adopt")
                 with Horizontal(classes="job_row"):
                     yield Button("RESET",id="jc_reset")
                     yield Button("CANCEL",id="jc_cancel")
@@ -2588,9 +2631,26 @@ def launch_terminal_ui(args, return_app: bool = False):
             except Exception as exc:
                 self.query_one("#job_designer_error",Static).update(str(exc))
 
+        def adopt_plan(self):
+            from oic_all_dim import supervisor_lock
+            try:
+                pid=self.query_one("#jc_legacy",Select).value
+                with supervisor_lock(),applied_list_write_lock(self.path):
+                    data=read_applied_jobs(self.path)
+                    candidates=dict(legacy_plan_candidates(self.catalogs,data["jobs"]))
+                    if pid not in candidates:
+                        raise ValueError("Select an available saved preparation")
+                    adopt_job_reference(data,pid,candidates[pid])
+                    save_applied_jobs(self.path,data)
+                self.exit()
+            except Exception as exc:
+                self.query_one("#job_designer_error",Static).update(str(exc))
+
         def on_button_pressed(self,event):
             key=event.button.id
-            if key=="jc_apply":
+            if key=="jc_adopt":
+                self.adopt_plan()
+            elif key=="jc_apply":
                 self.apply_job()
             elif key=="jc_cancel":
                 self.exit()
@@ -4241,6 +4301,16 @@ def launch_terminal_ui(args, return_app: bool = False):
                                 break
                             jid=job["job_id"]
                             prep=job["preparation_id"]
+                            from oic_all_dim_prepare import normalize_settings
+                            saved=db.get_preparation(prep)
+                            if not saved or saved["status"]!="READY":
+                                raise RuntimeError(f"{jid}: JOB PLAN REQUIRED")
+                            stored=normalize_settings(json.loads(saved["summary_json"])["plan_settings"])
+                            if not stored.get("scope"):
+                                stored["scope"]=[k for k in catalogs if db.conn.execute(
+                                    "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
+                            if stored!=job["config"]:
+                                raise RuntimeError(f"{jid}: configuration differs from saved plan; JOB PLAN REQUIRED")
                             self.call_from_thread(self.job_operation_started,jid,"START COLLECTION")
                             coverage=db.coverage(prep)
                             if coverage["planned"]>0 and coverage["covered"]==coverage["planned"] and db.all_work_finished(prep):
@@ -5008,40 +5078,22 @@ def launch_terminal_ui(args, return_app: bool = False):
             return f"{job['job_id']} {scope} | W:{c['workers']} X:{c['members_per_request']} Y:{c['years_per_request']} | {state}"
 
         def adopt_legacy_plan(self):
-            """Adopt only a single unambiguous existing READY plan; never clone it."""
             if JOB_LIST_PATH.exists():
                 return
-            import sqlite3
-            from oic_all_dim_prepare import inventory_fingerprint,normalize_settings
-            path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
-            if not path.is_file():
-                return
             try:
-                conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
-                try:
-                    rows=conn.execute("""SELECT id,summary_json FROM oic_preparations WHERE catalog_hash=?
-                        AND status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
-                        AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)""",
-                        (inventory_fingerprint(self.catalog_snapshot),)).fetchall()
-                    if len(rows)!=1:
-                        if rows:
-                            self.info("Multiple legacy plans found; use --prep-id to resume the intended plan.","warning")
-                        return
-                    prep,raw=rows[0]
-                    settings=normalize_settings(json.loads(raw)["plan_settings"])
-                    settings["scope"]=[k for k in self.catalog_snapshot if conn.execute(
-                        "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
-                finally:
-                    conn.close()
                 with applied_list_write_lock(JOB_LIST_PATH):
                     if JOB_LIST_PATH.exists():
                         return
                     data=read_applied_jobs()
-                    now=datetime.now(timezone.utc).isoformat()
-                    data["jobs"].append(dict(job_id=next_job_id(data),config=settings,status="READY",
-                        preparation_id=prep,created_at=now,updated_at=now,error=None))
+                    candidates=legacy_plan_candidates(self.catalog_snapshot,data["jobs"])
+                    if len(candidates)!=1:
+                        if candidates:
+                            self.info("Multiple legacy plans found; open JOB DESIGNER and ADOPT PLAN.","warning")
+                        return
+                    prep,settings=candidates[0]
+                    jid=adopt_job_reference(data,prep,settings)
                     save_applied_jobs(JOB_LIST_PATH,data)
-                self.info(f"Existing plan adopted as J001 | {prep[:12]} | original checkpoints retained","success")
+                self.info(f"Existing plan adopted as {jid} | {prep[:12]} | original checkpoints retained","success")
             except Exception as exc:
                 self.info(f"Existing plan not adopted: {exc}","warning")
 

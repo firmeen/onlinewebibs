@@ -2504,7 +2504,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         Button { height: 3; min-width: 6; background: #202C36; color: #DCE5EC;
                  border: solid #344551; padding: 0 1; }
         Button:hover { background: #2C3944; border: solid #526777; }
-        Button:focus { border: solid #8DC6DD; color: #FFFFFF; }
+        Button:focus { border: solid #8DC6DD; color: #FFFFFF; text-style: none; }
         Button.-success { background: #315D73; color: #FFFFFF; border: solid #527E95; }
         Button.-success:hover { background: #386C84; }
         Button.-error { background: #4A3038; color: #F0C8CC; border: solid #76505A; }
@@ -2558,7 +2558,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         .job_row Button { width: 1fr; min-width: 4; margin-right: 1; }
         #scope_toolbar { height: 3; align: right middle; }
         #scope_toolbar Button { width: 14; margin-left: 1; }
-        #scope_matrix { height: auto; overflow-x: auto; }
+        #scope_matrix { height: auto; min-height: 18; overflow-x: auto; }
         .scope_row { min-width: 72; }
         .scope_row Button { margin-right: 1; border: solid #30404D; }
         .scope_row .scope_category { width: 2fr; }
@@ -2569,7 +2569,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         .scope_row Button.scope_missing { color: #DFBF86; }
         .scope_row Button:disabled { background: #151D24; color: #8295A5; }
         .scope_row Button:focus { border: solid #8DC6DD; }
-        #scope_hint, #job_designer_summary, #job_designer_error { height: auto; color: #9AB4C4; }
+        #scope_hint, #job_designer_summary, #job_designer_error, #job_measures { height: auto; color: #A8C0D0; }
         #job_designer_error { color: #ed9898; }
         #job_actions { height: 4; margin-top: 1; border-top: solid #30404D; align: left middle; }
         #jc_reset, #jc_cancel { width: 12; }
@@ -2614,7 +2614,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                                 with Vertical(classes="job_config_field"):
                                     yield Label(label)
                                     yield Input(str(self.initial[key]),id="jc_"+key)
-                        yield Static("Measures: All executable")
+                        yield Static("Measures: All executable",id="job_measures")
                     with Vertical(classes="job_section"):
                         yield Static("02 / COLLECTION SCOPE",classes="job_heading")
                         with Horizontal(id="scope_toolbar"):
@@ -2836,7 +2836,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         #auth_row #auth_action { margin-right: 0; }
         .auth_heading, .section_title { height: 1; color: #9AB4C4; text-style: bold; }
         .auth_content { height: auto; color: #d5e1e6; }
-        #auto_auth { width: 1fr; }
+        #auto_auth { width: 16; }
         #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1 1;
                           border: solid #30404D; background: #141E27; }
         #auth_details { height: auto; color: #aebdc6; }
@@ -3044,7 +3044,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                         yield Static("FIELD CATALOG / Local caches",id="catalog_status")
                         yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
                     yield Static("",id="cube_matrix",markup=False)
-                    yield Static("ฟิลด์: ตรวจสอบแล้ว / ทั้งหมด | มุมมอง: เก็บสมาชิกครบ / ทั้งหมด",classes="input_hint")
+                    yield Static("Fields: Verified / Total | Hierarchies: Complete / Total",classes="input_hint")
                     with Horizontal(classes="actions"):
                         yield Button("REFRESH CATALOG",id="refresh_all_catalogs")
                         yield Button("VERIFY FIELDS",id="export_verified_catalog")
@@ -5607,7 +5607,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             mode,narrow=getattr(self,"_ui_layout",("standard",False))
             matrix=Table(box=box.SQUARE,expand=True,padding=(0,0) if narrow else (0,1),
                          show_header=True,show_lines=mode=="expanded",header_style="bold #91d1e3",border_style="#304352")
-            matrix.add_column("ประเภทประกันภัย",ratio=2,overflow="fold")
+            matrix.add_column("Insurance Type",ratio=2,overflow="fold")
             for kind in CUBE_TYPES:
                 matrix.add_column(year_labels[kind],ratio=2,overflow="fold")
             for code in QUERY_PROFILES:
@@ -5620,10 +5620,10 @@ def launch_terminal_ui(args, return_app: bool = False):
                     available+=status=="AVAILABLE"
                     inventory=snapshot.get("cubes",{}).get(key,{})
                     if status=="NOT_AVAILABLE":
-                        cells.append(Text("ไม่มี",style="#8599a5"))
+                        cells.append(Text("UNAVAILABLE",style="#8599a5"))
                         continue
                     if not catalog.get("web_scope_ready"):
-                        cells.append(Text("ยังไม่มีแค็ตตาล็อก" if status=="AVAILABLE" else "ไม่ทราบสถานะ",style="#dfbf86"))
+                        cells.append(Text("CATALOG REQUIRED" if status=="AVAILABLE" else "UNKNOWN",style="#dfbf86"))
                         continue
                     summary=catalog_verification_summary(catalog)
                     views+=catalog.get("view_count",0)
@@ -5644,9 +5644,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                     unresolved_measures+=inventory.get("unresolved_measures",0)
                     ready+=bool(n and complete==n and not inventory.get("unresolved_views",0))
                     h=f"{complete}/{n}" if n is not None and not snapshot.get("error") else "—"
-                    cells.append(Text.assemble((f"ฟิลด์ {summary['verified']}/{summary['total']}","#91d1e3"),
+                    cells.append(Text.assemble((f"Fields {summary['verified']}/{summary['total']}","#91d1e3"),
                                                "\n" if mode=="expanded" or narrow else " | ",
-                                               (f"มุมมอง {h}","#79c7aa" if n and complete==n else "#dfbf86")))
+                                               (f"Hierarchies {h}","#79c7aa" if n and complete==n else "#dfbf86")))
                 matrix.add_row(category_labels.get(code,code),*cells)
             coverage=100*totals["verified"]/totals["total"] if totals["total"] else 0
             self.query_one("#catalog_status",Static).update(Text(

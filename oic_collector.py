@@ -2497,16 +2497,61 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.selection = type(self.selection)(0,len(self.value))
 
 
+    # Presentation only: keep cube codes, configuration and operation handlers unchanged.
+    year_labels={"FY":"ปีบัญชี","UY":"ปีรับประกัน","AY":"ปีอุบัติเหตุ"}
+    category_labels={code:profile["name"] for code,profile in QUERY_PROFILES.items()}
+    button_style="""
+        Button { height: 3; min-width: 6; background: #252b30; color: #e6ebed; }
+        Button:hover { background: #35434c; }
+        Button:focus { background: #416778; color: #ffffff; }
+        Button.-success { background: #28794f; color: #ffffff; }
+        Button.-error { background: #773e43; color: #ffffff; }
+        Button:disabled { opacity: 0.55; }
+    """
+
+    def apply_ui_layout(app,width,height):
+        # Width and height are terminal cells, not pixels or font size.
+        mode="compact" if width<100 or height<28 else "standard" if width<140 or height<40 else "expanded"
+        narrow=width<100
+        layout=(mode,narrow)
+        if getattr(app,"_ui_layout",None)==layout:
+            return False
+        app._ui_layout=layout
+        for key in ("compact","standard","expanded"):
+            app.screen.set_class(mode==key,key+"_layout")
+        app.screen.set_class(narrow,"narrow_layout")
+        return True
+
+    def cube_caption(cube):
+        code,kind=cube.split("/",1)
+        return category_labels.get(code,code)+" / "+year_labels.get(kind,kind)
+
     class OICJobDesigner(App):
-        TITLE="OIC Job Designer"
-        CSS="""
-        Screen { background: #111c25; }
-        #job_workspace { padding: 1 2; height: 1fr; overflow-y: auto; }
+        TITLE="ออกแบบงานเก็บข้อมูล"
+        CSS=button_style+"""
+        Screen { background: #111c25; color: #dce5e9; }
+        Header, Footer { background: #17232e; }
+        #job_workspace { padding: 0 1; height: 1fr; overflow-y: auto; }
+        .job_section { height: auto; border: solid #304352; padding: 0 1; margin-top: 1; }
+        .job_heading { height: 1; color: #c9b996; text-style: bold; }
         .job_row { height: 3; }
-        .job_row Label, .job_row Checkbox, .job_row Input { width: 1fr; }
-        .job_row Button { width: 1fr; min-width: 8; }
-        #job_designer_summary, #job_designer_error { height: auto; min-height: 2; color: #c9b996; }
+        .job_row Label { width: 1fr; height: 3; content-align: left middle; }
+        .job_row Input { width: 1fr; height: 3; background: #16232e; }
+        .job_row Button { width: 1fr; min-width: 4; margin-right: 1; }
+        .scope_row Button { margin-right: 0; border: solid #304352; }
+        .scope_row .scope_category { width: 2fr; }
+        .scope_row Button.scope_on { background: #28794f; color: #ffffff; }
+        .scope_row Button.scope_partial { background: #665334; color: #ffffff; }
+        .scope_row Button.scope_missing { color: #dfbf86; }
+        .scope_row Button:disabled { background: #20262a; color: #aebdc6; }
+        .scope_row Button:focus { border: solid #91d1e3; }
+        #job_designer_summary, #job_designer_error { height: auto; color: #c9b996; }
         #job_designer_error { color: #ed9898; }
+        #job_actions { height: 3; margin-top: 1; }
+        #job_actions Button { width: 1fr; margin-right: 1; }
+        .compact_layout #job_workspace { padding: 0; }
+        .narrow_layout .scope_row Button { margin-right: 0; padding: 0; min-width: 4; }
+        .narrow_layout .scope_row .scope_category { width: 2fr; }
         """
         def __init__(self):
             super().__init__()
@@ -2520,101 +2565,100 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.document=read_applied_jobs(self.path)
             self.original=next((j for j in self.document["jobs"] if j["job_id"]==self.edit_id),None)
             if self.edit_id and not self.original:
-                raise ValueError("Job no longer exists")
+                raise ValueError("ไม่พบงานที่ต้องการแก้ไข")
             self.initial=self.original["config"] if self.original else self.defaults
             self.legacy=legacy_plan_candidates(self.catalogs,self.document["jobs"]) if not self.edit_id else []
-            self.syncing=False
+            self.scope_selection=set()
 
         def compose(self):
             yield Header()
             with Vertical(id="job_workspace"):
-                yield Static("OIC / JOB DESIGNER")
-                yield Static("01 / REQUEST CONFIGURATION")
-                for key,label in (("workers","Workers"),("years_per_request","Years per Request"),
-                                  ("members_per_request","Members per Request"),("timeout","Timeout (s)"),("delay","Delay (s)")):
+                with Vertical(classes="job_section"):
+                    yield Static("01 / การตั้งค่าคำขอ",classes="job_heading")
+                    for key,label in (("workers","จำนวนตัวทำงาน"),("years_per_request","จำนวนปีต่อคำขอ"),
+                                      ("members_per_request","จำนวนสมาชิกต่อคำขอ"),("timeout","เวลารอสูงสุด (วินาที)"),("delay","เวลาหน่วง (วินาที)")):
+                        with Horizontal(classes="job_row"):
+                            yield Label(label)
+                            yield Input(str(self.initial[key]),id="jc_"+key)
+                    yield Static("ข้อมูลที่เก็บ: ทั้งหมดที่สามารถเรียกใช้งานได้")
+                with Vertical(classes="job_section"):
+                    yield Static("02 / ขอบเขตการเก็บข้อมูล",classes="job_heading")
                     with Horizontal(classes="job_row"):
-                        yield Label(label)
-                        yield Input(str(self.initial[key]),id="jc_"+key)
-                yield Static("Measures: ALL EXECUTABLE")
-                yield Static("02 / COLLECTION SCOPE")
-                with Horizontal(classes="job_row"):
-                    yield Button("SELECT ALL",id="jc_all")
-                    yield Button("CLEAR",id="jc_clear")
-                with Horizontal(classes="job_row"):
-                    yield Label("Category")
-                    for kind in ("FY","UY","AY"):
-                        yield Checkbox(kind,id="jc_col_"+kind)
-                for code in ("AH","FI","MR","MI","MV"):
-                    with Horizontal(classes="job_row"):
-                        yield Checkbox(code,id="jc_row_"+code)
-                        for kind in ("FY","UY","AY"):
-                            cube=f"{code}/{kind}"
-                            p,c,f=self.catalogs[cube]
-                            label=kind if cube in self.available and c.get("web_scope_ready") and f else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED" if cube in self.available else "UNKNOWN"
-                            yield Checkbox(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available)
-                yield Static("",id="job_designer_summary")
-                yield Static("",id="job_designer_error")
-                if self.legacy:
-                    with Horizontal(classes="job_row"):
-                        yield Select([(f"{pid[:12]} | W:{c['workers']} X:{c['members_per_request']} | {len(c['scope'])} cubes",pid)
-                                      for pid,c,_ in self.legacy],prompt="Existing preparation",id="jc_legacy")
-                        yield Button("ADOPT PLAN",id="jc_adopt")
-                with Horizontal(classes="job_row"):
-                    yield Button("RESET",id="jc_reset")
-                    yield Button("CANCEL",id="jc_cancel")
-                    yield Button("APPLY",id="jc_apply",variant="success")
+                        yield Button("เลือกทั้งหมด",id="jc_all")
+                        yield Button("ล้างการเลือก",id="jc_clear")
+                    with Horizontal(classes="job_row scope_row"):
+                        yield Label("ประเภทประกันภัย",classes="scope_category")
+                        for kind in CUBE_TYPES:
+                            yield Button(year_labels[kind],id="jc_col_"+kind)
+                    for code in category_labels:
+                        with Horizontal(classes="job_row scope_row"):
+                            yield Button(category_labels[code],id="jc_row_"+code,classes="scope_category")
+                            for kind in CUBE_TYPES:
+                                cube=f"{code}/{kind}"
+                                p,c,f=self.catalogs.get(cube,({}, {}, []))
+                                missing=cube in self.available and not (c.get("web_scope_ready") and f)
+                                label="เลือก" if cube in self.available else "ไม่มี" if p.get("availability")=="NOT_AVAILABLE" else "ไม่ทราบ"
+                                yield Button(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available,
+                                             classes="scope_missing" if missing else "")
+                with Vertical(classes="job_section"):
+                    yield Static("03 / สรุปการตั้งค่า",classes="job_heading")
+                    yield Static("",id="job_designer_summary",markup=False)
+                    yield Static("",id="job_designer_error",markup=False)
+                    if self.legacy:
+                        with Horizontal(classes="job_row"):
+                            yield Select([(f"แผน {i} | ตัวทำงาน {c['workers']} | สมาชิก {c['members_per_request']} | ขอบเขต {len(c['scope'])}",pid)
+                                          for i,(pid,c,_) in enumerate(self.legacy,1)],
+                                         prompt="เลือกแผนงานเดิม",id="jc_legacy")
+                            yield Button("ใช้แผนงานเดิม",id="jc_adopt")
+                with Horizontal(id="job_actions"):
+                    yield Button("คืนค่าเริ่มต้น",id="jc_reset")
+                    yield Button("ยกเลิก",id="jc_cancel")
+                    yield Button("นำไปใช้",id="jc_apply",variant="success")
             yield Footer()
 
         def on_mount(self):
+            apply_ui_layout(self,self.size.width,self.size.height)
             self.set_scope(self.initial.get("scope") or self.available)
             missing=set(self.initial.get("scope") or ())-set(self.available)
             if missing:
-                self.query_one("#job_designer_error",Static).update("Saved scope unavailable: "+", ".join(sorted(missing)))
+                self.query_one("#job_designer_error",Static).update("ขอบเขตที่บันทึกไว้ไม่พร้อมใช้งาน: "+", ".join(cube_caption(k) for k in sorted(missing)))
+
+        def on_resize(self,event):
+            if self.is_mounted:
+                apply_ui_layout(self,event.size.width,event.size.height)
 
         def cube_widget(self,cube):
-            return self.query_one("#jc_cube_"+cube.replace("/","_"),Checkbox)
+            return self.query_one("#jc_cube_"+cube.replace("/","_"),Button)
 
         def selected_scope(self):
-            return [cube for cube in self.available if self.cube_widget(cube).value]
+            return [cube for cube in self.available if cube in self.scope_selection]
 
         def set_scope(self,scope):
-            self.syncing=True
-            try:
-                for cube in self.available:
-                    widget=self.cube_widget(cube)
-                    with widget.prevent(Checkbox.Changed):
-                        widget.value=cube in scope
-                for code in ("AH","FI","MR","MI","MV"):
-                    keys=[k for k in self.available if k.startswith(code+"/")]
-                    widget=self.query_one("#jc_row_"+code,Checkbox)
+            self.scope_selection=set(scope)&set(self.available)
+            for cube in self.available:
+                widget=self.cube_widget(cube)
+                selected=cube in self.scope_selection
+                widget.set_class(selected,"scope_on")
+                p,c,f=self.catalogs[cube]
+                missing=not (c.get("web_scope_ready") and f)
+                widget.set_class(missing,"scope_missing")
+                widget.label=("เลือกแล้ว" if selected else "ไม่เลือก")+(" / ยังไม่มีรายการ" if missing else "")
+            for prefix,groups in (("jc_row_",category_labels),("jc_col_",year_labels)):
+                for group,label in groups.items():
+                    keys={k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group)}
+                    widget=self.query_one("#"+prefix+group,Button)
                     widget.disabled=not keys
-                    with widget.prevent(Checkbox.Changed):
-                        widget.value=bool(keys) and all(k in scope for k in keys)
-                for kind in ("FY","UY","AY"):
-                    keys=[k for k in self.available if k.endswith("/"+kind)]
-                    widget=self.query_one("#jc_col_"+kind,Checkbox)
-                    widget.disabled=not keys
-                    with widget.prevent(Checkbox.Changed):
-                        widget.value=bool(keys) and all(k in scope for k in keys)
-            finally:
-                self.syncing=False
+                    selected=keys & self.scope_selection
+                    widget.set_class(bool(keys) and selected==keys,"scope_on")
+                    widget.set_class(bool(selected) and selected!=keys,"scope_partial")
+                    widget.label=label
             self.update_summary()
 
-        def on_checkbox_changed(self,event):
-            if self.syncing or not self.is_mounted:
+        def toggle_scope(self,keys):
+            keys=set(keys)&set(self.available)
+            if not keys:
                 return
-            name=event.checkbox.id or ""
-            selected=set(self.selected_scope())
-            if name.startswith("jc_row_") or name.startswith("jc_col_"):
-                # Ignore queued notifications for group values already updated by set_scope.
-                if event.value!=event.checkbox.value:
-                    return
-                group=name.rsplit("_",1)[-1]
-                keys=[k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group)]
-                if bool(keys) and all(k in selected for k in keys)==event.value:
-                    return
-                selected.update(keys) if event.value else selected.difference_update(keys)
-            self.set_scope(selected)
+            self.set_scope(self.scope_selection-keys if keys<=self.scope_selection else self.scope_selection|keys)
 
         def build_config(self):
             from oic_all_dim_prepare import plan_settings
@@ -2628,11 +2672,16 @@ def launch_terminal_ui(args, return_app: bool = False):
             scope=self.selected_scope()
             try:
                 c=self.build_config()
-                label=f"W:{c['workers']} X:{c['members_per_request']} Y:{c['years_per_request']} T:{c['timeout']}s D:{c['delay']}s"
+                label=(f"ตัวทำงาน {c['workers']} | ปีต่อคำขอ {c['years_per_request']} | สมาชิกต่อคำขอ {c['members_per_request']}\n"
+                       f"เวลารอสูงสุด {c['timeout']} วินาที | เวลาหน่วง {c['delay']} วินาที")
+                valid=True
             except (ValueError,OverflowError):
-                label="Invalid configuration"
+                label="กรุณาตรวจสอบค่าการตั้งค่าและเลือกขอบเขตอย่างน้อยหนึ่งรายการ"
+                valid=False
+            missing=sum(not (self.catalogs[k][1].get("web_scope_ready") and self.catalogs[k][2]) for k in scope)
             self.query_one("#job_designer_summary",Static).update(
-                f"{label} | Selected Cubes {len(scope)}/{len(self.available)} | "+("ALL" if scope and len(scope)==len(self.available) else ", ".join(scope)))
+                f"{label}\nเลือกแล้ว {len(scope)}/{len(self.available)} ขอบเขต | ไม่พร้อมใช้งาน {15-len(self.available)} | ยังไม่มีรายการ {missing}")
+            self.query_one("#jc_apply",Button).disabled=not valid
 
         def on_input_changed(self,event):
             self.update_summary()
@@ -2645,18 +2694,18 @@ def launch_terminal_ui(args, return_app: bool = False):
                     data=read_applied_jobs(self.path)
                     old=next((j for j in data["jobs"] if j["job_id"]==self.edit_id),None)
                     if self.edit_id and (not old or old!=self.original):
-                        raise ValueError("Job changed; reopen designer")
+                        raise ValueError("งานถูกเปลี่ยนแปลง กรุณาเปิดหน้าต่างใหม่")
                     if old and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]) and old["status"]=="READY":
-                        raise ValueError("Prepared job scope cannot change; create a new job")
+                        raise ValueError("ไม่สามารถเปลี่ยนขอบเขตของแผนที่เตรียมแล้ว กรุณาสร้างงานใหม่")
                     if any(j["job_id"]!=self.edit_id and job_config_identity(j["config"])==job_config_identity(config) for j in data["jobs"]):
-                        raise ValueError("Duplicate job configuration")
+                        raise ValueError("มีงานที่ใช้การตั้งค่าเดียวกันแล้ว")
                     overlap=[j["job_id"] for j in data["jobs"] if j["job_id"]!=self.edit_id
                              and set(j["config"].get("scope") or self.available)&set(config["scope"])]
                     confirmation=(data["revision"],job_config_identity(config))
                     if overlap and (not old or old["config"]!=config) and getattr(self,"overlap_confirmation",None)!=confirmation:
                         self.overlap_confirmation=confirmation
                         self.query_one("#job_designer_error",Static).update(
-                            "Scope overlaps "+", ".join(overlap)+". New J is independent and may collect duplicate data. Press APPLY again to confirm.")
+                            "ขอบเขตซ้ำกับงาน "+", ".join(overlap)+" งานใหม่อาจเก็บข้อมูลซ้ำ กดนำไปใช้อีกครั้งเพื่อยืนยัน")
                         return
                     now=datetime.now(timezone.utc).isoformat()
                     if old:
@@ -2670,7 +2719,17 @@ def launch_terminal_ui(args, return_app: bool = False):
                     save_applied_jobs(self.path,data)
                 self.exit()
             except Exception as exc:
-                self.query_one("#job_designer_error",Static).update(str(exc))
+                self.show_job_error(exc)
+
+        def show_job_error(self,exc):
+            # Preserve diagnostic detail in the developer log, not the Thai UI.
+            known=("งานถูกเปลี่ยนแปลง กรุณาเปิดหน้าต่างใหม่",
+                   "ไม่สามารถเปลี่ยนขอบเขตของแผนที่เตรียมแล้ว กรุณาสร้างงานใหม่",
+                   "มีงานที่ใช้การตั้งค่าเดียวกันแล้ว",
+                   "กรุณาเลือกแผนงานเดิมที่พร้อมใช้งาน")
+            self.log.error(type(exc).__name__,str(exc))
+            message=str(exc) if str(exc) in known else "ไม่สามารถบันทึกหรือใช้แผนงานได้ กรุณาตรวจสอบการตั้งค่าและงานที่กำลังทำงาน"
+            self.query_one("#job_designer_error",Static).update(message)
 
         def adopt_plan(self):
             from oic_all_dim import supervisor_lock
@@ -2680,16 +2739,21 @@ def launch_terminal_ui(args, return_app: bool = False):
                     data=read_applied_jobs(self.path)
                     candidates={pid:(config,jid) for pid,config,jid in legacy_plan_candidates(self.catalogs,data["jobs"])}
                     if pid not in candidates:
-                        raise ValueError("Select an available saved preparation")
+                        raise ValueError("กรุณาเลือกแผนงานเดิมที่พร้อมใช้งาน")
                     adopt_job_reference(data,pid,*candidates[pid])
                     save_applied_jobs(self.path,data)
                 self.exit()
             except Exception as exc:
-                self.query_one("#job_designer_error",Static).update(str(exc))
+                self.show_job_error(exc)
 
         def on_button_pressed(self,event):
-            key=event.button.id
-            if key=="jc_adopt":
+            key=event.button.id or ""
+            if key.startswith("jc_cube_"):
+                self.toggle_scope([key.removeprefix("jc_cube_").replace("_","/")])
+            elif key.startswith("jc_row_") or key.startswith("jc_col_"):
+                group=key.rsplit("_",1)[-1]
+                self.toggle_scope(k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group))
+            elif key=="jc_adopt":
                 self.adopt_plan()
             elif key=="jc_apply":
                 self.apply_job()
@@ -2700,8 +2764,9 @@ def launch_terminal_ui(args, return_app: bool = False):
             elif key=="jc_clear":
                 self.set_scope([])
             elif key=="jc_reset":
-                for name,value in self.defaults.items():
-                    self.query_one("#jc_"+name,Input).value=str(value)
+                for name in ("workers","years_per_request","members_per_request","timeout","delay"):
+                    self.query_one("#jc_"+name,Input).value=str(self.defaults[name])
+                self.query_one("#job_designer_error",Static).update("")
                 self.set_scope(self.available)
 
 
@@ -2719,17 +2784,13 @@ def launch_terminal_ui(args, return_app: bool = False):
             Binding("s", "field_to_y", "Y Axis", show=False),
         ]
 
-        CSS = """
+        CSS = button_style+"""
         Screen { background: #0d141b; color: #dce5e9; }
         Header, Footer { background: #17232e; color: #dce5e9; }
         #workspace { height: 1fr; padding: 0 1; overflow-y: auto; }
         #brand_row { height: 3; margin-top: 1; background: #17232e; }
         #brand { width: 1fr; height: 3; padding: 0 1; border-left: thick #ac9b79;
                  content-align: left middle; text-style: bold; color: #e9e7df; }
-        Button { height: 3; background: #2c4c5d; color: #e6ebed; min-width: 8; }
-        Button:hover { background: #375c6c; }
-        Button:focus { background: #416778; color: #ffffff; }
-        Button:disabled { opacity: 0.45; }
         #brand_row Button { width: auto; margin-left: 1; }
         #auth_row { height: 8; margin-top: 1; }
         .auth_panel { width: 1fr; height: 1fr; padding: 0 1;
@@ -2739,7 +2800,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         .auth_heading, .section_title { height: 1; color: #c9b996; text-style: bold; }
         .auth_content { height: auto; color: #d5e1e6; }
         #auto_auth { width: 1fr; }
-        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1;
+        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1 1;
                           border: solid #304352; background: #16232e; }
         #auth_details { height: auto; color: #aebdc6; }
         #credentials { height: 5; }
@@ -2758,31 +2819,51 @@ def launch_terminal_ui(args, return_app: bool = False):
         #categories, #catalog_panel, #summary { display: none; }
         .actions { height: 3; }
         .actions Button { width: 1fr; margin-right: 1; }
-        .section { height: auto; margin-top: 1; padding: 0 1 1;
+        .section { height: auto; margin-top: 1; padding: 0 1 1 1;
                    border: solid #304352; background: #101a22; }
         #catalog_status, #member_status { height: auto; color: #aebdc6; }
         #cube_matrix { height: auto; color: #dce5e9; }
         #job_header { height: 3; align: left middle; }
         #job_header .section_title { width: 1fr; }
         #job_header Button { width: auto; margin-left: 1; }
-        #job_lists { height: 11; min-height: 9; }
+        #job_lists { height: 8; min-height: 5; }
+        .expanded_layout #job_lists { height: 10; }
+        .compact_layout #job_lists { height: 6; }
         #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #304352;
                                         background: #16232e; padding: 0 1; }
         #applied_panel { margin-right: 1; }
         #applied_title, #pending_job_title { height: 1; color: #c9b996; text-style: bold; }
         #applied_query_list, #pending_job_list { height: 1fr; overflow-y: auto; }
-        #selected_query_summary { width: 1fr; height: auto; color: #9fb0ba; }
-        #selection_actions { height: 3; align: left middle; margin-top: 1; }
-        #selection_actions Button { width: 9; margin-left: 1; }
-        #run_queries, #start { background: #23685f; }
-        #stop, #force_stop { background: #633d40; }
+        #selected_query_summary { height: auto; color: #9fb0ba; }
+        #execution_actions, #selection_actions { height: 3; }
+        #execution_actions Button, #selection_actions Button { width: 1fr; margin-right: 1; }
         #force_stop { display: none; }
-        #progress_panel { height: auto; min-height: 8; }
+        #progress_panel { height: auto; padding: 0 1; }
+        #monitor_body { height: auto; align: left middle; }
+        #monitor_info { width: 1fr; height: auto; }
         #status { height: auto; min-height: 1; color: #c7d3da; }
-        #collection_metrics { height: auto; min-height: 1; color: #91d1e3; }
-        #progress { height: 2; }
-        #monitor_actions { height: 3; align: right middle; }
+        #collection_metrics { height: auto; color: #91d1e3; }
+        #progress { width: 1fr; height: 1; }
+        #progress Bar { width: 1fr; }
+        #monitor_actions { width: auto; height: 3; align: right middle; }
         #monitor_actions Button { width: 14; margin-left: 1; }
+        .operation_idle #collection_metrics, .operation_idle #progress { display: none; }
+        .compact_layout .section { margin-top: 0; padding: 0 1; }
+        .compact_layout #activity_panel { min-height: 4; }
+        .narrow_layout #auth_row, .narrow_layout #job_lists,
+        .narrow_layout #credentials, .narrow_layout #config_row { layout: vertical; height: auto; }
+        .narrow_layout .auth_panel { width: 1fr; height: auto; min-height: 5; margin-right: 0; }
+        .narrow_layout #auth_action { height: auto; }
+        .narrow_layout #applied_panel, .narrow_layout #pending_panel { width: 1fr; height: 7; margin-right: 0; }
+        .narrow_layout .credential_group, .narrow_layout #output_group, .narrow_layout #category_group { height: 4; width: 1fr; }
+        .narrow_layout .actions, .narrow_layout #execution_actions, .narrow_layout #selection_actions {
+            layout: grid; grid-size: 2; grid-rows: 3; grid-gutter: 0 1; height: 6;
+        }
+        .narrow_layout .actions Button, .narrow_layout #execution_actions Button,
+        .narrow_layout #selection_actions Button { margin-right: 0; }
+        .narrow_layout #monitor_actions Button { width: 12; }
+        .narrow_layout #monitor_body { layout: vertical; height: auto; }
+        .narrow_layout #monitor_actions { width: 1fr; }
         #activity_panel { height: 1fr; min-height: 6; margin-top: 1; border: solid #293c49; background: #101a22; }
         #activity_title { height: 1; padding-left: 1; background: #17232e; color: #c9b996; text-style: bold; }
         #activity { height: 1fr; padding: 0 1; background: #101a22; }
@@ -2877,7 +2958,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     with Vertical(id="auth_action",classes="auth_panel"):
                         yield Static("AUTHENTICATION",classes="auth_heading")
                         yield Static("IDLE",id="auth_runtime",classes="auth_content")
-                        yield Button("AUTO AUTH",id="auto_auth")
+                        yield Button("AUTO AUTH",id="auto_auth",variant="success")
 
                 # Original inputs remain mounted for the authentication/config callbacks.
                 with Vertical(id="settings_panel"):
@@ -2919,7 +3000,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     yield Static("02 / CATALOG & MEMBER INVENTORY",classes="section_title")
                     yield Static("FIELD CATALOG / Local caches",id="catalog_status")
                     yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
-                    yield Static("",id="cube_matrix")
+                    yield Static("",id="cube_matrix",markup=False)
                     with Horizontal(classes="actions"):
                         yield Button("REFRESH CATALOG",id="refresh_all_catalogs")
                         yield Button("VERIFY FIELDS",id="export_verified_catalog")
@@ -2935,30 +3016,31 @@ def launch_terminal_ui(args, return_app: bool = False):
                         with Vertical(id="applied_panel"):
                             yield Static("APPLIED — 0 QUERIES / 0 JOBS",id="applied_title")
                             yield OptionList(id="applied_query_list",compact=True,markup=False)
-                            with Horizontal(classes="actions"):
-                                yield Button("RUN Q",id="run_queries")
-                                yield Button("RUN J",id="start")
-                                yield Button("RESUME",id="resume_run")
                         with Vertical(id="pending_panel"):
                             yield Static("PENDING JOBS — 0",id="pending_job_title")
                             yield OptionList(id="pending_job_list",compact=True,markup=False)
-                            with Horizontal(classes="actions"):
-                                yield Button("JOB PLAN",id="job_plan")
+                    with Horizontal(id="execution_actions"):
+                        yield Button("RUN QUERIES",id="run_queries",variant="success")
+                        yield Button("START COLLECTION",id="start",variant="success")
+                        yield Button("RESUME",id="resume_run")
+                        yield Button("JOB PLAN",id="job_plan")
+                    yield Static("SELECTED: NONE",id="selected_query_summary")
                     with Horizontal(id="selection_actions"):
-                        yield Static("SELECTED: NONE",id="selected_query_summary")
                         yield Button("EDIT",id="edit_selected")
-                        yield Button("REMOVE",id="remove_selected")
-                        yield Button("UP",id="move_selected_up")
-                        yield Button("DOWN",id="move_selected_down")
+                        yield Button("REMOVE",id="remove_selected",variant="error")
+                        yield Button("MOVE UP",id="move_selected_up")
+                        yield Button("MOVE DOWN",id="move_selected_down")
 
-                with Vertical(id="progress_panel",classes="section"):
-                    yield Static("04 / OPERATION & COLLECTION MONITOR",classes="section_title")
-                    yield Static("READY / Waiting for user action",id="status",markup=False)
-                    yield Static("WORKER SLOTS — | SPEED — | ETA —",id="collection_metrics",markup=False)
-                    yield ProgressBar(total=100,show_eta=False,show_percentage=True,id="progress")
-                    with Horizontal(id="monitor_actions"):
-                        yield Button("STOP",id="stop")
-                        yield Button("FORCE STOP",id="force_stop")
+                with Vertical(id="progress_panel",classes="section operation_idle"):
+                    with Horizontal(id="monitor_body"):
+                        with Vertical(id="monitor_info"):
+                            yield Static("04 / OPERATION & COLLECTION MONITOR",classes="section_title")
+                            yield Static("READY / Waiting for user action",id="status",markup=False)
+                            yield Static("WORKER SLOTS — | SPEED — | ETA —",id="collection_metrics",markup=False)
+                            yield ProgressBar(total=100,show_eta=False,show_percentage=True,id="progress")
+                        with Horizontal(id="monitor_actions"):
+                            yield Button("STOP",id="stop",variant="error")
+                            yield Button("FORCE STOP",id="force_stop",variant="error")
 
                 with Vertical(id="activity_panel"):
                     yield Static("05 / ACTIVITY LOG",id="activity_title")
@@ -2969,7 +3051,13 @@ def launch_terminal_ui(args, return_app: bool = False):
         # INITIALIZATION
         # ====================================================
 
+        def on_resize(self,event):
+            if self.is_mounted and apply_ui_layout(self,event.size.width,event.size.height):
+                if self.catalog_snapshot:
+                    self.update_catalog_summary()
+
         def on_mount(self) -> None:
+            apply_ui_layout(self,self.size.width,self.size.height)
             table = self.query_one(
                 "#table",
                 DataTable,
@@ -4131,6 +4219,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             busy: bool,
         ) -> None:
             self.busy = busy
+            self.query_one("#progress_panel",Vertical).set_class(not (busy or self.active_run is not None),"operation_idle")
             if busy:
                 self.mask_credentials()
             self.query_one("#force_stop",Button).display=self.active_run is not None
@@ -5466,14 +5555,17 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         def update_catalog_summary(self) -> None:
             from rich.table import Table
+            from rich import box
             totals=dict(total=0,verified=0,mapped=0,unverified=0,unsupported=0,selectable=0)
             saved=expected=done=hierarchies=counted=partial=failed=ready=available=0
             views=measures=unresolved_views=unresolved_measures=0
             snapshot=self.member_inventory
-            matrix=Table(box=None,expand=True,padding=(0,1),show_header=True,header_style="bold #91d1e3")
-            matrix.add_column("CLASS",no_wrap=True,width=6)
+            mode,narrow=getattr(self,"_ui_layout",("standard",False))
+            matrix=Table(box=box.SQUARE,expand=True,padding=(0,0) if narrow else (0,1),
+                         show_header=True,show_lines=mode=="expanded",header_style="bold #91d1e3",border_style="#304352")
+            matrix.add_column("ประเภทประกันภัย",ratio=2,overflow="fold")
             for kind in CUBE_TYPES:
-                matrix.add_column(kind,ratio=1)
+                matrix.add_column(year_labels[kind],ratio=2,overflow="fold")
             for code in QUERY_PROFILES:
                 cells=[]
                 for kind in CUBE_TYPES:
@@ -5483,10 +5575,10 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.catalog_statuses[key]=status
                     inventory=snapshot.get("cubes",{}).get(key,{})
                     if status=="NOT_AVAILABLE":
-                        cells.append(Text("N/A",style="#8599a5"))
+                        cells.append(Text("ไม่มี",style="#8599a5"))
                         continue
                     if not catalog.get("web_scope_ready"):
-                        cells.append(Text("CATALOG REQUIRED" if status=="AVAILABLE" else status,style="#dfbf86"))
+                        cells.append(Text("ยังไม่มีแค็ตตาล็อก" if status=="AVAILABLE" else "ไม่ทราบสถานะ",style="#dfbf86"))
                         continue
                     summary=catalog_verification_summary(catalog)
                     available+=status=="AVAILABLE"
@@ -5508,15 +5600,16 @@ def launch_terminal_ui(args, return_app: bool = False):
                     unresolved_measures+=inventory.get("unresolved_measures",0)
                     ready+=bool(n and complete==n and not inventory.get("unresolved_views",0))
                     h=f"{complete}/{n}" if n is not None and not snapshot.get("error") else "—"
-                    cells.append(Text.assemble((f"F {summary['verified']}/{summary['total']}","#91d1e3"),
-                                               "  |  ",(f"H {h}","#79c7aa" if n and complete==n else "#dfbf86")))
-                matrix.add_row(code,*cells)
+                    cells.append(Text.assemble((f"ฟิลด์ {summary['verified']}/{summary['total']}","#91d1e3"),
+                                               "\n" if mode=="expanded" or narrow else " | ",
+                                               (f"มุมมอง {h}","#79c7aa" if n and complete==n else "#dfbf86")))
+                matrix.add_row(category_labels.get(code,code),*cells)
             coverage=100*totals["verified"]/totals["total"] if totals["total"] else 0
             self.query_one("#catalog_status",Static).update(Text(
                 f"GETSTRUCTURE | CUBES {available}/{len(QUERY_PROFILES)*len(CUBE_TYPES)} | FIELDS {totals['total']:,} | "
                 f"VERIFIED {totals['verified']:,} ({coverage:.2f}%) | MAPPED {totals['mapped']:,} | "
                 f"UNVERIFIED {totals['unverified']:,} | UNSUPPORTED {totals['unsupported']:,}\n"
-                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,} | F = Verified / Total; H = Complete / Total hierarchies"))
+                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,} | ฟิลด์ = ตรวจสอบแล้ว / ทั้งหมด; มุมมอง = เก็บสมาชิกครบ / ทั้งหมด"))
             if snapshot.get("error"):
                 member_text="MEMBER INVENTORY / SUMMARY UNAVAILABLE | "+str(snapshot["error"])
             else:
@@ -5871,7 +5964,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             Binding("escape", "cancel", "Cancel", show=True),
         ]
 
-        CSS = """
+        CSS = button_style+"""
         Screen {
             background: #0d141b;
             color: #dce5e9;
@@ -5883,7 +5976,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         #designer_root {
             height: 1fr;
-            padding: 0 2 1 2;
+            padding: 0 1;
+            overflow-y: auto;
         }
 
         #designer_title {
@@ -5910,7 +6004,7 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         #designer_panels {
             height: 1fr;
-            min-height: 15;
+            min-height: 39;
         }
 
         #catalog_left {
@@ -5950,8 +6044,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         .designer_axis {
             height: 1fr;
-            min-height: 4;
-            margin-bottom: 1;
+            min-height: 9;
+            margin-bottom: 0;
         }
 
         .designer_axis OptionList {
@@ -6015,14 +6109,19 @@ def launch_terminal_ui(args, return_app: bool = False):
         #duplicate_confirm { background: #665334; }
         #duplicate_cancel { background: #633d40; }
 
-        Button {
-            background: #2c4c5d;
-            color: #e6ebed;
-        }
-
-        Button:focus {
-            background: #416778;
-        }
+        #designer_add_controls Button { width: 1fr; }
+        #designer_footer Button { width: 1fr; }
+        .compact_layout #designer_title { height: 1; padding: 0 1; }
+        .compact_layout #designer_root { padding: 0; }
+        .narrow_layout #designer_panels { layout: vertical; height: auto; }
+        .narrow_layout #catalog_left { width: 1fr; height: 20; margin-right: 0; }
+        .narrow_layout #query_right { width: 1fr; height: auto; }
+        .narrow_layout .designer_axis { height: 9; }
+        .narrow_layout #designer_header { layout: vertical; height: auto; }
+        .narrow_layout #designer_header Select, .narrow_layout #designer_status { width: 1fr; }
+        .narrow_layout #designer_add_controls { layout: grid; grid-size: 3; grid-rows: 3; height: 6; }
+        .narrow_layout #designer_footer { layout: grid; grid-size: 2; grid-rows: 3; height: 9; }
+        .narrow_layout #designer_settings { height: auto; layout: grid; grid-size: 2; grid-rows: 3; }
 
         Input {
             background: #16232e;
@@ -6244,7 +6343,12 @@ def launch_terminal_ui(args, return_app: bool = False):
 
             yield Footer()
 
+        def on_resize(self,event):
+            if self.is_mounted:
+                apply_ui_layout(self,event.size.width,event.size.height)
+
         def on_mount(self) -> None:
+            apply_ui_layout(self,self.size.width,self.size.height)
             self.selection_path.parent.mkdir(parents=True, exist_ok=True)
             self.selection_path.with_suffix(".lock").write_text(
                 str(os.getpid()), encoding="ascii")

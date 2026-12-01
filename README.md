@@ -319,7 +319,8 @@ catalog, member inventory, raw XML, and .env; do not reset output.
    engine and saved plan. A partially failed J stops the collection queue.
 5. On the first launch, a single compatible existing READY legacy preparation
    is adopted as J001 without regenerating any requests. If multiple legacy
-   plans exist, choose the intended ID explicitly via CLI. Use
+   plans exist, choose the intended preparation in JOB DESIGNER and select
+   ADOPT PLAN. CLI can also select a preparation explicitly. Use
    `python oic_all_dim.py --status --prep-id <id>` to inspect it and
    `python oic_all_dim.py --prep-id <id>` to resume. CLI execution/export
    requires an explicit ID when more than one compatible READY plan exists.
@@ -328,7 +329,7 @@ catalog, member inventory, raw XML, and .env; do not reset output.
    preparation is retained. Worker count changes update round-robin assignment;
    X/Y changes replace only uncollected pages in an atomic SQLite transaction.
    COMMITTED and EMPTY rows, existing observations, and raw XML remain intact.
-   Requests with a saved response are retained for the existing replay mechanism.
+   Requests with a saved response or recovery-extended timeout are retained for the existing replay/retry mechanism.
    FAILED requests remain visible; changing settings does not silently reset
    terminal failures. A different cube scope requires a separate J.
 7. **EXPORT CATALOG** is independent of the collection Excel. It reads local

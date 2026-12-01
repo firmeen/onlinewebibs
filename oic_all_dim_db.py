@@ -157,7 +157,7 @@ class OICDatabase:
     def preparation(self, fingerprint):
         with self.transaction():
             row = self.conn.execute(
-                "SELECT * FROM oic_preparations WHERE catalog_hash=? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM oic_preparations WHERE catalog_hash=? AND json_extract(summary_json,'$.job_id') IS NULL ORDER BY created_at DESC LIMIT 1",
                 (fingerprint,)).fetchone()
             if row and row["status"] in ("PREPARING", "READY"):
                 return dict(row)
@@ -594,7 +594,7 @@ class OICDatabase:
                 self.conn.execute("""UPDATE oic_requests SET status='RETRY',attempts=0,available_at=0
                     WHERE prep=? AND status='FAILED' AND error LIKE ?""",(prep,prefix+"%"))
 
-    def apply_plan_settings(self, prep, settings, *, replacements=None, retire=()):
+    def apply_plan_settings(self, prep, settings, *, replacements=None, retire=(), job_id=None):
         """Change one idle plan atomically; never touch successful requests."""
         with self.transaction():
             current = self.get_preparation(prep)
@@ -653,7 +653,7 @@ class OICDatabase:
             after = self.coverage(prep)
             if before != after:
                 raise RuntimeError("Replan changed planned or covered cells; rolled back")
-            summary.update(plan_settings=settings,coverage=after,requests=self.progress(prep),
+            summary.update(job_id=job_id or summary.get("job_id"),plan_settings=settings,coverage=after,requests=self.progress(prep),
                            recommended_concurrency=settings["workers"])
             self.finalize_preparation(prep,"READY",summary,settings["workers"])
         return summary

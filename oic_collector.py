@@ -2305,6 +2305,85 @@ def save_applied_queries(path: Path, document: dict, *,
     document.update(payload)
 
 
+JOB_LIST_PATH = BASE_DIR / "output" / "applied_jobs.json"
+
+
+def read_applied_jobs(path=JOB_LIST_PATH):
+    from oic_all_dim_prepare import normalize_settings
+    try:
+        data=json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"storage_version":1,"revision":None,"next_job_sequence":1,"jobs":[]}
+    if not isinstance(data,dict) or data.get("storage_version")!=1 or not isinstance(data.get("jobs"),list):
+        raise ValueError("Invalid applied_jobs.json")
+    seen=set()
+    for job in data["jobs"]:
+        jid=job["job_id"]
+        if not re.fullmatch(r"J[0-9]{3,}",jid) or jid in seen:
+            raise ValueError("Invalid or duplicate job ID")
+        seen.add(jid)
+        job["config"]=normalize_settings(job["config"])
+        if job["status"] not in ("PENDING","READY") or (job["status"]=="READY" and not job.get("preparation_id")):
+            raise ValueError(f"{jid}: invalid job status")
+    data["next_job_sequence"]=max(int(data.get("next_job_sequence",1)),max((int(j[1:])+1 for j in seen),default=1))
+    return data
+
+
+def save_applied_jobs(path,data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    data["storage_version"]=1
+    data["revision"]=uuid.uuid4().hex
+    temp=path.with_name(path.name+"."+uuid.uuid4().hex+".tmp")
+    try:
+        temp.write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+        os.replace(temp,path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def job_config_identity(config):
+    from oic_all_dim_prepare import normalize_settings
+    return json.dumps(normalize_settings(config),sort_keys=True,separators=(",",":"))
+
+
+def next_job_id(data):
+    jid=f"J{data['next_job_sequence']:03d}"
+    data["next_job_sequence"]+=1
+    return jid
+
+
+def job_statuses(jobs):
+    import sqlite3
+    path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+    if not path.is_file():
+        return {}
+    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    try:
+        result={}
+        for job in jobs:
+            prep=job.get("preparation_id")
+            if not prep:
+                continue
+            row=conn.execute("SELECT status FROM oic_preparations WHERE id=?",(prep,)).fetchone()
+            if not row or row[0]!="READY":
+                result[job["job_id"]]="PLAN REQUIRED"
+                continue
+            counts=dict(conn.execute("SELECT status,count(*) FROM oic_requests WHERE prep=? GROUP BY status",(prep,)))
+            run=conn.execute("SELECT state FROM oic_runs WHERE prep=? ORDER BY created_at DESC LIMIT 1",(prep,)).fetchone()
+            if run and run[0] in ("RUNNING","STARTING","STOPPING"):
+                state=run[0]
+            elif any(counts.get(k) for k in ("PENDING","RETRY","RUNNING")):
+                state="STOPPED" if run else "READY"
+            elif any(counts.get(k) for k in ("FAILED","NEEDS_REPREPARE")):
+                state="PARTIAL"
+            else:
+                state="COMPLETED"
+            result[job["job_id"]]=state
+        return result
+    finally:
+        conn.close()
+
+
 # ============================================================
 # TERMINAL APPLICATION
 # ============================================================
@@ -2346,6 +2425,176 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         def action_select_all(self):
             self.selection = type(self.selection)(0,len(self.value))
+
+
+    class OICJobDesigner(App):
+        TITLE="OIC Job Designer"
+        CSS="""
+        Screen { background: #111c25; }
+        #job_workspace { padding: 1 2; height: 1fr; }
+        .job_row { height: 3; }
+        .job_row Label, .job_row Checkbox, .job_row Input { width: 1fr; }
+        .job_row Button { width: 1fr; min-width: 8; }
+        #job_designer_summary, #job_designer_error { height: auto; min-height: 2; color: #c9b996; }
+        #job_designer_error { color: #ed9898; }
+        """
+        def __init__(self):
+            super().__init__()
+            from oic_all_dim_prepare import load_all_catalogs,plan_settings
+            self.path=Path(args.jobs_file).resolve()
+            self.edit_id=args.edit_job
+            self.catalogs=load_all_catalogs()
+            self.available=[k for k,(p,c,f) in self.catalogs.items()
+                            if p["availability"]=="AVAILABLE" and c.get("web_scope_ready") and f]
+            self.defaults=plan_settings()
+            self.document=read_applied_jobs(self.path)
+            self.original=next((j for j in self.document["jobs"] if j["job_id"]==self.edit_id),None)
+            if self.edit_id and not self.original:
+                raise ValueError("Job no longer exists")
+            self.initial=self.original["config"] if self.original else self.defaults
+            self.syncing=False
+
+        def compose(self):
+            yield Header()
+            with Vertical(id="job_workspace"):
+                yield Static("OIC / JOB DESIGNER")
+                yield Static("01 / REQUEST CONFIGURATION")
+                for key,label in (("workers","Workers"),("years_per_request","Years per Request"),
+                                  ("members_per_request","Members per Request"),("timeout","Timeout (s)"),("delay","Delay (s)")):
+                    with Horizontal(classes="job_row"):
+                        yield Label(label)
+                        yield Input(str(self.initial[key]),id="jc_"+key)
+                yield Static("Measures: ALL EXECUTABLE")
+                yield Static("02 / COLLECTION SCOPE")
+                with Horizontal(classes="job_row"):
+                    yield Button("SELECT ALL",id="jc_all")
+                    yield Button("CLEAR",id="jc_clear")
+                with Horizontal(classes="job_row"):
+                    yield Label("Category")
+                    for kind in ("FY","UY","AY"):
+                        yield Checkbox(kind,id="jc_col_"+kind)
+                for code in ("AH","FI","MR","MI","MV"):
+                    with Horizontal(classes="job_row"):
+                        yield Checkbox(code,id="jc_row_"+code)
+                        for kind in ("FY","UY","AY"):
+                            cube=f"{code}/{kind}"
+                            p,c,f=self.catalogs[cube]
+                            label=kind if cube in self.available else "N/A" if p["availability"]=="NOT_AVAILABLE" else "CATALOG REQUIRED"
+                            yield Checkbox(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available)
+                yield Static("",id="job_designer_summary")
+                yield Static("",id="job_designer_error")
+                with Horizontal(classes="job_row"):
+                    yield Button("RESET",id="jc_reset")
+                    yield Button("CANCEL",id="jc_cancel")
+                    yield Button("APPLY",id="jc_apply",variant="success")
+            yield Footer()
+
+        def on_mount(self):
+            self.set_scope(self.initial.get("scope") or self.available)
+
+        def cube_widget(self,cube):
+            return self.query_one("#jc_cube_"+cube.replace("/","_"),Checkbox)
+
+        def selected_scope(self):
+            return [cube for cube in self.available if self.cube_widget(cube).value]
+
+        def set_scope(self,scope):
+            self.syncing=True
+            try:
+                for cube in self.available:
+                    self.cube_widget(cube).value=cube in scope
+                for code in ("AH","FI","MR","MI","MV"):
+                    keys=[k for k in self.available if k.startswith(code+"/")]
+                    widget=self.query_one("#jc_row_"+code,Checkbox)
+                    widget.disabled=not keys
+                    widget.value=bool(keys) and all(k in scope for k in keys)
+                for kind in ("FY","UY","AY"):
+                    keys=[k for k in self.available if k.endswith("/"+kind)]
+                    widget=self.query_one("#jc_col_"+kind,Checkbox)
+                    widget.disabled=not keys
+                    widget.value=bool(keys) and all(k in scope for k in keys)
+            finally:
+                self.syncing=False
+            self.update_summary()
+
+        def on_checkbox_changed(self,event):
+            if self.syncing or not self.is_mounted:
+                return
+            name=event.checkbox.id or ""
+            selected=set(self.selected_scope())
+            if name.startswith("jc_row_") or name.startswith("jc_col_"):
+                # Ignore queued notifications for group values already updated by set_scope.
+                if event.value!=event.checkbox.value:
+                    return
+                group=name.rsplit("_",1)[-1]
+                keys=[k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group)]
+                if bool(keys) and all(k in selected for k in keys)==event.value:
+                    return
+                selected.update(keys) if event.value else selected.difference_update(keys)
+            self.set_scope(selected)
+
+        def build_config(self):
+            from oic_all_dim_prepare import plan_settings
+            read=lambda k:self.query_one("#jc_"+k,Input).value
+            return plan_settings(int(read("workers")),int(read("years_per_request")),
+                int(read("members_per_request")),int(read("timeout")),float(read("delay")),self.selected_scope())
+
+        def update_summary(self):
+            if not self.is_mounted:
+                return
+            scope=self.selected_scope()
+            try:
+                c=self.build_config()
+                label=f"W:{c['workers']} X:{c['members_per_request']} Y:{c['years_per_request']} T:{c['timeout']}s D:{c['delay']}s"
+            except (ValueError,OverflowError):
+                label="Invalid configuration"
+            self.query_one("#job_designer_summary",Static).update(
+                f"{label} | Selected Cubes {len(scope)}/{len(self.available)} | "+("ALL" if scope and len(scope)==len(self.available) else ", ".join(scope)))
+
+        def on_input_changed(self,event):
+            self.update_summary()
+
+        def apply_job(self):
+            from oic_all_dim import supervisor_lock
+            try:
+                config=self.build_config()
+                with supervisor_lock(), applied_list_write_lock(self.path):
+                    data=read_applied_jobs(self.path)
+                    old=next((j for j in data["jobs"] if j["job_id"]==self.edit_id),None)
+                    if self.edit_id and (not old or old!=self.original):
+                        raise ValueError("Job changed; reopen designer")
+                    if old and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]):
+                        raise ValueError("Prepared job scope cannot change; create a new job")
+                    if any(j["job_id"]!=self.edit_id and job_config_identity(j["config"])==job_config_identity(config) for j in data["jobs"]):
+                        raise ValueError("Duplicate job configuration")
+                    now=datetime.now(timezone.utc).isoformat()
+                    if old:
+                        if old["config"]==config:
+                            self.exit()
+                            return
+                        old.update(config=config,status="PENDING",updated_at=now,error=None)
+                    else:
+                        data["jobs"].append(dict(job_id=next_job_id(data),config=config,status="PENDING",
+                            preparation_id=None,created_at=now,updated_at=now,error=None))
+                    save_applied_jobs(self.path,data)
+                self.exit()
+            except Exception as exc:
+                self.query_one("#job_designer_error",Static).update(str(exc))
+
+        def on_button_pressed(self,event):
+            key=event.button.id
+            if key=="jc_apply":
+                self.apply_job()
+            elif key=="jc_cancel":
+                self.exit()
+            elif key=="jc_all":
+                self.set_scope(self.available)
+            elif key=="jc_clear":
+                self.set_scope([])
+            elif key=="jc_reset":
+                for name,value in self.defaults.items():
+                    self.query_one("#jc_"+name,Input).value=str(value)
+                self.set_scope(self.available)
 
 
     class OICApp(App):
@@ -2649,7 +2898,12 @@ def launch_terminal_ui(args, return_app: bool = False):
         #applied_title { height: 1; color: #c9b996; text-style: bold; }
         #applied_query_list { height: 1fr; overflow-y: auto; }
         #applied_actions { height: 3; }
-        #applied_actions Button { min-width: 12; margin-right: 1; }
+        #applied_actions Button, #pending_actions Button { min-width: 8; margin-right: 1; width: 1fr; }
+        #job_lists { height: 15; min-height: 9; }
+        #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #304352; padding: 0 1; }
+        #pending_job_title { height: 1; color: #c9b996; text-style: bold; }
+        #pending_job_list { height: 1fr; overflow-y: auto; }
+        #pending_actions { height: 3; }
         #selected_query_summary { height: 2; padding: 0 1; color: #9fb0ba; }
         #inventory_row { height: auto; margin-top: 1; }
         #catalog_status, #member_status { width: 1fr; height: auto; min-height: 3; padding: 0 2;
@@ -2689,6 +2943,10 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.last_run_path = None
             self.applied_config = None
             self.applied_queries = []
+            self.applied_jobs = []
+            self.job_revision = None
+            self.job_states = {}
+            self.active_job_id = None
             self.selection_revision = None
             self.batch_process = None
             self.query_states = {}
@@ -2836,10 +3094,12 @@ def launch_terminal_ui(args, return_app: bool = False):
 
                     yield Button("AUTO AUTH", id="auto_auth")
                     yield Button("QUERY DESIGNER", id="open_designer")
+                    yield Button("JOB DESIGNER", id="open_job_designer")
                     yield Button("LOAD ALL", id="load_all")
                     yield Button("REFRESH CATALOG", id="refresh_all_catalogs")
                     yield Button("CHECK VERIFIED", id="export_verified_catalog")
                     yield Button("REFRESH MEMBER", id="prepare_all_dimensions")
+                    yield Button("EXPORT CATALOG", id="export_catalog")
                     yield Button("JOB PLAN", id="job_plan")
                     yield Button("RUN QUERIES", id="run_queries")
                     yield Button(
@@ -2923,15 +3183,24 @@ def launch_terminal_ui(args, return_app: bool = False):
                     )
 
                 # Field editing is delegated to a separate Textual window.
-                with Vertical(id="applied_panel"):
-                    yield Static("APPLIED QUERIES — 0 QUERIES", id="applied_title")
-                    yield OptionList(id="applied_query_list", compact=True, markup=False)
-                    with Horizontal(id="applied_actions"):
-                        yield Button("REMOVE", id="remove_applied")
-                        yield Button("MOVE UP", id="move_applied_up")
-                        yield Button("MOVE DOWN", id="move_applied_down")
-                    yield Static("No applied queries. Open Query Designer.",
-                                 id="selected_query_summary")
+                with Horizontal(id="job_lists"):
+                    with Vertical(id="applied_panel"):
+                        yield Static("APPLIED — 0 QUERIES / 0 JOBS", id="applied_title")
+                        yield OptionList(id="applied_query_list", compact=True, markup=False)
+                        with Horizontal(id="applied_actions"):
+                            yield Button("EDIT J", id="edit_applied_job")
+                            yield Button("REMOVE", id="remove_applied")
+                            yield Button("UP", id="move_applied_up")
+                            yield Button("DOWN", id="move_applied_down")
+                        yield Static("Ready Q and J plans",id="selected_query_summary")
+                    with Vertical(id="pending_panel"):
+                        yield Static("PENDING JOBS — 0",id="pending_job_title")
+                        yield OptionList(id="pending_job_list",compact=True,markup=False)
+                        with Horizontal(id="pending_actions"):
+                            yield Button("EDIT",id="edit_pending_job")
+                            yield Button("REMOVE",id="remove_pending_job")
+                            yield Button("UP",id="move_pending_job_up")
+                            yield Button("DOWN",id="move_pending_job_down")
                 with Horizontal(id="inventory_row"):
                     yield Static("FIELD CATALOG / Local caches", id="catalog_status")
                     yield Static("MEMBER INVENTORY / NOT PREPARED", id="member_status")
@@ -3030,6 +3299,7 @@ def launch_terminal_ui(args, return_app: bool = False):
             )
             # Resolve the configured output location before restoring the
             # Applied Query List or reconnecting to an active batch.
+            self.adopt_legacy_plan()
             self.poll_applied_selection()
             self.reconnect_active_batch()
 
@@ -3869,7 +4139,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 if not self.busy and not self.catalog_running and not self.auth_check_running:
                     self.start_selected_query()
             elif button_id=="job_plan":
-                self.action_prepare_all_dimensions(mode="plan")
+                self.action_prepare_pending_jobs()
             elif button_id=="load_all":
                 self.start_catalog_workflow("all")
 
@@ -3891,7 +4161,18 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.action_open_output()
 
             elif button_id == "resume_run":
-                self.resume_selected_query()
+                self.resume_selected_item()
+            elif button_id == "open_job_designer":
+                self.open_job_designer()
+            elif button_id == "export_catalog":
+                self.action_export_catalog()
+            elif button_id == "edit_applied_job":
+                self.manage_applied("edit")
+            elif button_id in ("edit_pending_job","remove_pending_job","move_pending_job_up","move_pending_job_down"):
+                selected=self.query_one("#pending_job_list",OptionList).highlighted_option
+                if selected:
+                    action={"edit_pending_job":"edit","remove_pending_job":"remove","move_pending_job_up":"up","move_pending_job_down":"down"}[button_id]
+                    self.manage_job(selected.id,action)
             elif button_id == "open_designer":
                 self.open_query_designer()
             elif button_id == "prepare_all_dimensions":
@@ -4100,6 +4381,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                 "refresh_all_catalogs",
                 "export_verified_catalog",
                 "open_designer",
+                "open_job_designer", "export_catalog", "edit_applied_job", "remove_applied",
+                "move_applied_up", "move_applied_down", "edit_pending_job", "remove_pending_job",
+                "move_pending_job_up", "move_pending_job_down",
                 "auto_auth",
                 "resume_run",
             ):
@@ -4709,11 +4993,14 @@ def launch_terminal_ui(args, return_app: bool = False):
                          f" V:{len(cfg['measures'])}  W:{cfg['workers']}  "
                          f"{self.query_states.get(item['query_id'], 'PLANNED')}")
                 listing.add_option(Option(label, id=item["query_id"]))
-            if self.applied_queries:
-                ids = [q["query_id"] for q in self.applied_queries]
+            ready=[j for j in self.applied_jobs if j["status"]=="READY"]
+            for j in ready:
+                listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+            if self.applied_queries or ready:
+                ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
                 listing.highlighted = ids.index(focused) if focused in ids else 0
             self.query_one("#applied_title", Static).update(
-                f"APPLIED QUERIES — {len(self.applied_queries)} QUERIES")
+                f"APPLIED — {len(self.applied_queries)} QUERY / {len(ready)} JOB")
             self.query_one("#selected_query_summary", Static).update(
                 "APPLY creates tasks; START executes the prepared batch. "
                 "Duplicate checks use only this list.")
@@ -4748,6 +5035,14 @@ def launch_terminal_ui(args, return_app: bool = False):
             if selected is None:
                 self.info("Select an Applied Query first.", "warning")
                 return
+            if self.busy:
+                return
+            if selected.id.startswith("J"):
+                self.manage_job(selected.id,action)
+                return
+            if action=="edit":
+                self.info("Use QUERY DESIGNER for Q items","warning")
+                return
             path = self.selection_file()
             try:
                 with applied_list_write_lock(path):
@@ -4777,6 +5072,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.info(f"Cannot edit Applied List: {exc}", "warning")
 
         def poll_applied_selection(self) -> None:
+            self.poll_jobs()
             path = self.selection_file()
             if not path.is_file():
                 return
@@ -6764,7 +7060,10 @@ def launch_terminal_ui(args, return_app: bool = False):
 
     if return_app:
         return OICApp()
-    if getattr(args, "designer", False):
+    if getattr(args,"job_designer",False):
+        with applied_list_write_lock(Path(args.jobs_file).with_suffix(".designer")):
+            OICJobDesigner().run()
+    elif getattr(args, "designer", False):
         OICQueryDesigner().run()
     else:
         OICApp().run()
@@ -6782,6 +7081,9 @@ def main() -> int:
         )
     )
 
+    parser.add_argument("--job-designer",action="store_true")
+    parser.add_argument("--jobs-file",default=str(JOB_LIST_PATH))
+    parser.add_argument("--edit-job")
     parser.add_argument("--designer", action="store_true",
                         help="Open the dedicated Textual query designer")
     parser.add_argument("--selection-file", type=str, default="output/applied_queries.json")

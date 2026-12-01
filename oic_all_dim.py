@@ -195,7 +195,7 @@ class PrepareMonitor:
             # Logging handler acquires the monitor lock only after it is released.
             # File logging remains independent of the live renderer.
             log(message)
-        if self.on_progress is not None and event in ("phase","cube","plan_job","summary","inventory_snapshot","inventory"):
+        if self.on_progress is not None and event in ("phase","cube","plan_job","summary","inventory_snapshot","inventory","preparation_created","activity"):
             if event=="phase" and "cube" not in data:
                 data=dict(data,cube=self.context_cube())
             self.on_progress(event,**data)
@@ -2576,7 +2576,7 @@ def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_eve
             raise CollectionError("USER_STOP")
 
     def emit(event,**data):
-        if event!="summary":
+        if event not in ("summary","preparation_created"):
             ensure_running()
         monitor.emit(event,**data)
     try:
@@ -2761,6 +2761,8 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None
         workers=settings.get("workers",DEFAULT_WORKERS)
     if workers!=settings.get("workers"):
         raise RuntimeError("Worker count differs from saved Job Plan; generate a matching plan")
+    if not db.coverage(prep["id"])["planned"]:
+        raise RuntimeError("Saved plan contains no extraction requests")
     if db.all_work_finished(prep["id"]):
         failed_exports=export_consolidated_excel(db,prep["id"])
         progress=db.progress(prep["id"])
@@ -2798,10 +2800,31 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None
                 code=1
             db.finish_run(rid,state)
         else:
+            code=1
+            state="STOPPING"
             log("Workers still stopping; resume only after their processes exit")
         notify_collection_progress(db,rid,on_progress)
         log(f"RUN {state} | {db.progress(prep['id'])}")
     return code
+
+
+def catalog_field_status(field,availability,dimensions,measures):
+    status=field.get("status")
+    reason=str(field.get("mapping_reason") or "").lower()
+    # Unsupported collection semantics are not evidence of upstream non-support.
+    support="SUPPORTED" if status=="VERIFIED" else "UNKNOWN"
+    if status=="UNSUPPORTED" and not any(word in reason for word in ("calculat","derived","semantics","mapping","evidence")):
+        support="UNSUPPORTED"
+    verification=status if status in ("VERIFIED","MAPPED","UNVERIFIED") else "UNVERIFIED" if status=="UNSUPPORTED" else "UNKNOWN"
+    eligible=status in ("VERIFIED","MAPPED") and field.get("mdx") in (dimensions if field["type"]=="DIMENSION" else measures)
+    return support,verification,availability=="AVAILABLE" and eligible
+
+
+def catalog_caption(value):
+    text=str(value or "").strip()
+    if not text or text=="(unnamed)" or re.search(r"\]\s*\.\s*&?\[",text) or re.fullmatch(r"\[[^\]]+\]",text):
+        return None
+    return " ".join(text.split())
 
 
 def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None):
@@ -2810,7 +2833,7 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.formatting.rule import CellIsRule
     from openpyxl.utils import get_column_letter
-    from oic_all_dim_prepare import classify_fields, saved_scope_matches, inventory_checkpoint
+    from oic_all_dim_prepare import classify_fields, compatible_inventory, inventory_checkpoint
     destination=Path(destination or PROJECT_ROOT/"output"/"catalog"/"OIC_CATALOG.xlsx")
     destination.parent.mkdir(parents=True,exist_ok=True)
     temp=destination.with_name(destination.stem+"."+uuid.uuid4().hex+".tmp.xlsx")
@@ -2848,6 +2871,19 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
         # Do not expose technical names, credentials, payloads or raw server errors.
         if not value:
             return None
+        reason=str(value).lower()
+        for needle,note in (
+            ("calculation semantics","ยังไม่ยืนยันรูปแบบการคำนวณ"),
+            ("calculated","เป็นข้อมูลที่ต้องคำนวณเพิ่มเติม"),
+            ("derived","เป็นข้อมูลที่ต้องคำนวณเพิ่มเติม"),
+            ("ambiguous","พบ Mapping มากกว่าหนึ่งรายการ"),
+            ("no unique","ยังไม่พบ Mapping ที่ยืนยันได้"),
+            ("verification evidence","ไม่มีหลักฐานการตรวจสอบที่เพียงพอ"),
+            ("conflicting","พบข้อมูล Mapping ที่ขัดแย้งกัน"),
+            ("exact mdx","จับคู่ข้อมูลจาก Metadata ได้"),
+            ("valid dataset","ผ่านการตรวจสอบด้วยการ Execute")):
+            if needle in reason:
+                return note
         return "มีรายละเอียดการตรวจสอบใน Catalog เดิม"
 
     try:
@@ -2855,10 +2891,8 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
             conn=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=10)
             conn.row_factory=sqlite3.Row
             conn.execute("BEGIN")
-            candidates=conn.execute("""SELECT id FROM oic_preparations
-                WHERE status IN ('READY','PREPARING') ORDER BY created_at DESC""").fetchall()
-        else:
-            candidates=[]
+        sources=compatible_inventory(conn,catalogs,require_complete=False) if conn else {}
+        unmatched_members=0
         for cube,(profile,catalog,fields) in catalogs.items():
             check()
             if on_progress:
@@ -2867,46 +2901,35 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
             availability=profile["availability"]
             cube_status="UNAVAILABLE" if availability=="NOT_AVAILABLE" else availability
             dimensions,measures=classify_fields(fields)
-            # Use one compatible snapshot per cube, not the sum of copied J inventories.
-            prep=None
-            best=-1
-            checkpoints={}
-            if conn:
-                for row in candidates:
-                    pid=row["id"]
-                    if not saved_scope_matches(conn,pid,{cube:catalogs[cube]}):
-                        continue
-                    if conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND cube=? AND error LIKE 'SOURCE_VERSION_CHANGED%' LIMIT 1",(pid,cube)).fetchone():
-                        continue
-                    cp={h:inventory_checkpoint(conn,pid,cube,h) for h in dimensions}
-                    score=sum(v["status"] in ("COMPLETE","EMPTY") for v in cp.values())
-                    if score>best or (score==best and sum(v["saved"] for v in cp.values())>sum(v["saved"] for v in checkpoints.values())):
-                        best,prep,checkpoints=score,pid,cp
+            source=sources.get(cube,{})
+            prep=source.get("prep")
+            checkpoints=source.get("hierarchies",{})
+            if not catalog.get("web_scope_ready") and not fields:
+                append(sheets[0],[code,kind,cube_status]+[None]*14)
+                continue
             counts={k:0 for k in ("SUPPORTED","UNSUPPORTED","UNKNOWN","VERIFIED","UNVERIFIED","MAPPED","READY")}
             by_h={}
             for field in fields:
                 typ=field["type"]
                 mdx=field.get("mdx")
                 status=field.get("status")
-                support="SUPPORTED" if status=="VERIFIED" else "UNSUPPORTED" if status=="UNSUPPORTED" else "UNKNOWN"
-                verification=status if status in ("VERIFIED","MAPPED","UNVERIFIED") else (
-                    field.get("reported_status") if field.get("reported_status") in ("VERIFIED","MAPPED","UNVERIFIED") else "UNKNOWN")
-                eligible=(status in ("VERIFIED","MAPPED") and mdx in (dimensions if typ=="DIMENSION" else measures))
-                ready=availability=="AVAILABLE" and eligible
+                support,verification,ready=catalog_field_status(field,availability,dimensions,measures)
                 counts[support]+=1
-                if verification in counts:
+                if verification in ("VERIFIED","UNVERIFIED","MAPPED"):
                     counts[verification]+=1
                 counts["READY"]+=int(ready)
-                caption=field.get("caption") or field.get("display")
-                group=field.get("group_dimension") or field.get("dimension")
+                caption=catalog_caption(field.get("caption")) or catalog_caption(field.get("display"))
+                group=catalog_caption(field.get("group_dimension")) or catalog_caption(field.get("dimension"))
                 details=field.get("details") or {}
                 row=[code,kind,group,caption,cube_status,support,verification,"YES" if ready else "NO"]
                 note=clean_note(field.get("mapping_reason"))
+                if field.get("reported_status")=="VERIFIED" and verification!="VERIFIED":
+                    note="รายงานเดิมระบุ VERIFIED; "+(note or "ยังไม่ยืนยันสถานะปัจจุบัน")
                 if typ=="DIMENSION":
                     cp=checkpoints.get(mdx)
                     append(sheets[1],row+[cp["expected"] if cp else None,cp["saved"] if cp else None,
                                            cp["status"] if cp else "UNKNOWN",note])
-                    if mdx in dimensions:
+                    if mdx:
                         by_h.setdefault(mdx,(group,caption))
                 else:
                     saved={}
@@ -2918,7 +2941,7 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
                     append(sheets[2],row+[saved.get("DATA_TYPE") or details.get("DATATYPE"),
                         details.get("SUMMARYTYPE") or saved.get("MEASURE_AGGREGATOR"),
                         details.get("UNIT") or saved.get("UNIT"),note])
-            expected=sum(v["expected"] for v in checkpoints.values()) if checkpoints and all(v["expected"] is not None for v in checkpoints.values()) else None
+            expected=sum(v["expected"] for v in checkpoints.values()) if checkpoints and len(checkpoints)==len(dimensions) and all(v["expected"] is not None for v in checkpoints.values()) else None
             saved_count=sum(v["saved"] for v in checkpoints.values()) if prep else None
             percentage=saved_count/expected if expected and saved_count is not None else None
             append(sheets[0],[code,kind,cube_status,len(fields),sum(f["type"]=="DIMENSION" for f in fields),
@@ -2926,8 +2949,12 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
                 counts["VERIFIED"],counts["UNVERIFIED"],counts["MAPPED"],counts["READY"],
                 sum(v["status"] in ("COMPLETE","EMPTY") for v in checkpoints.values()),expected,saved_count,percentage])
             if conn and prep:
-                for h,(group,caption) in by_h.items():
+                for h, in conn.execute("SELECT hierarchy FROM oic_dimensions WHERE prep=? AND cube=?",(prep,cube)):
                     check()
+                    group,caption=by_h.get(h,(None,None))
+                    if not caption:
+                        unmatched_members+=conn.execute("SELECT count(*) FROM oic_members WHERE prep=? AND cube=? AND hierarchy=?",(prep,cube,h)).fetchone()[0]
+                    cp=checkpoints.get(h) or inventory_checkpoint(conn,prep,cube,h)
                     for r in conn.execute("""SELECT m.caption,p.caption AS parent_caption,m.metadata_json,l.metadata_json AS level_json
                         FROM oic_members m LEFT JOIN oic_members p ON p.prep=m.prep AND p.cube=m.cube
                         AND p.hierarchy=m.hierarchy AND p.unique_name=m.parent
@@ -2937,13 +2964,15 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
                         m=json.loads(r["metadata_json"])
                         level=json.loads(r["level_json"] or "{}")
                         typ="ALL" if m.get("is_all_member") else "CALCULATED" if m.get("is_calculated_member") else m.get("member_type")
-                        append(sheets[3],[code,kind,group,caption,r["caption"],r["parent_caption"],
-                            level.get("LEVEL_CAPTION") or m.get("level_number"),typ,checkpoints[h]["status"]])
+                        if row_counts[sheets[3].title]%512==0:
+                            check()
+                        append(sheets[3],[code,kind,group,caption,catalog_caption(r["caption"]),catalog_caption(r["parent_caption"]),
+                            catalog_caption(level.get("LEVEL_CAPTION")) or m.get("level_number"),typ,cp["status"]])
         sheets[0].column_dimensions["Q"].width=28
         for i in range(2,sheets[0].max_row+1):
             sheets[0].cell(i,17).number_format="0.00%"
         palette={"AVAILABLE":"D9EAD3","SUPPORTED":"D9EAD3","VERIFIED":"D9EAD3","YES":"D9EAD3","COMPLETE":"D9EAD3","EMPTY":"D9EAD3",
-                 "MAPPED":"FFF2CC","UNVERIFIED":"FFF2CC","UNKNOWN":"FFF2CC","PENDING":"FFF2CC",
+                 "MAPPED":"FFF2CC","UNVERIFIED":"FFF2CC","UNKNOWN":"FFF2CC","PENDING":"FFF2CC","PARTIAL":"FFF2CC","COUNTED":"FFF2CC",
                  "UNSUPPORTED":"F4CCCC","UNAVAILABLE":"F4CCCC","FAILED":"F4CCCC","NO":"F4CCCC"}
         for ws in sheets:
             check()
@@ -2959,6 +2988,8 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
                 width=max(len(str(c.value or "")) for c in col)
                 ws.column_dimensions[get_column_letter(idx)].width=max(15,min(48,width+4))
             for row in ws.iter_rows(min_row=2):
+                if row[0].row%512==0:
+                    check()
                 if row[0].row%2==0:
                     for cell in row:
                         cell.fill=PatternFill("solid",fgColor="EEF3F9")
@@ -2974,7 +3005,7 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
         wb.save(temp)
         check()
         os.replace(temp,destination)
-        return {"path":str(destination),"sheets":{ws.title:ws.max_row-1 for ws in sheets}}
+        return {"path":str(destination),"sheets":{ws.title:ws.max_row-1 for ws in sheets},"unmatched_members":unmatched_members}
     finally:
         if conn:
             conn.close()
@@ -2983,21 +3014,28 @@ def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None
 
 
 def execution_plan_matches(db,prep,catalogs):
-    from oic_all_dim_prepare import inventory_fingerprint, saved_scope_matches, selected_cubes
-    summary=json.loads(prep["summary_json"] or "{}")
-    settings=summary.get("plan_settings") or {}
+    from oic_all_dim_prepare import PLANNER_VERSION,PLAN_POLICY,saved_scope_matches,selected_cubes
     try:
-        if settings.get("scope"):
-            selected=selected_cubes(catalogs,settings)
-            return saved_scope_matches(db.conn,prep["id"],selected)
-        return prep["catalog_hash"]==inventory_fingerprint(catalogs)
-    except (ValueError,KeyError):
+        summary=json.loads(prep["summary_json"] or "{}")
+        if (prep["status"]!="READY" or summary.get("scope")!="WEB_ONLY"
+                or summary.get("planner_version")!=PLANNER_VERSION or summary.get("plan_policy")!=PLAN_POLICY):
+            return False
+        settings=summary.get("plan_settings") or {}
+        keys={r[0] for r in db.conn.execute("SELECT DISTINCT cube FROM oic_jobs WHERE prep=?",(prep["id"],))}
+        if not keys or (settings.get("scope") and set(settings["scope"])!=keys):
+            return False
+        if db.conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND (status='NEEDS_REPREPARE' OR error LIKE 'SOURCE_VERSION_CHANGED%') LIMIT 1",(prep["id"],)).fetchone():
+            return False
+        selected=selected_cubes(catalogs,dict(settings,scope=[k for k in catalogs if k in keys]))
+        return set(selected)==keys and saved_scope_matches(db.conn,prep["id"],selected)
+    except (ValueError,KeyError,TypeError):
         return False
 
 
 def select_execution_plan(db,catalogs,prep_id=None):
     if prep_id:
-        return db.get_preparation(prep_id)
+        row=db.get_preparation(prep_id)
+        return row if row and execution_plan_matches(db,row,catalogs) else None
     rows=[dict(row) for row in db.conn.execute("""SELECT * FROM oic_preparations
         WHERE status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
         AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)

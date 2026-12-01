@@ -45,7 +45,7 @@ BASE_URL = "https://onlinewebibs.oic.or.th"
 XMLA_URL = BASE_URL + "/xmla-proxy/api/xmla-proxy"
 PAGE_PATH = "/WebForm/Dashboard/Pivot/DynamicPivotCube.aspx"
 TOKEN_URL = BASE_URL + "/WebForm/Dashboard/Pivot/PivotCube.asmx/GenToken"
-DEFAULT_WORKERS = 4
+from oic_all_dim_prepare import DEFAULT_WORKERS, YEARS_PER_REQUEST, MEMBERS_PER_REQUEST, COLLECTION_TIMEOUT, REQUEST_DELAY
 MAX_RESPONSE_BYTES = 100 * 1024 * 1024
 MAX_ATTEMPTS = 3
 STARTUP_TIMEOUT = 60
@@ -1806,8 +1806,7 @@ def collection_snapshot(conn,rid):
     for row in groups:
         cube,job,status,n,cells,attempts=row
         totals["attempts"]+=attempts
-        if status=="REPLACED":
-            totals["splits"]+=n
+        # Replanned requests are retired pages, not timeout/scope splits.
         if status in ("STANDBY","REPLACED","PROBE","PROBE_FAILED"):
             continue
         c=cubes.setdefault(cube,{"planned":0,"covered":0})
@@ -1825,6 +1824,7 @@ def collection_snapshot(conn,rid):
             totals["running"]+=n
         else:
             totals["pending"]+=n
+    totals["splits"]=conn.execute("SELECT count(*) FROM oic_requests WHERE prep=? AND status='REPLACED' AND coalesce(error,'') NOT LIKE 'REPLAN:%'",(prep,)).fetchone()[0]
     totals["jobs"]=conn.execute("SELECT count(*) FROM oic_jobs WHERE prep=?",(prep,)).fetchone()[0]
     totals["jobs_done"]=sum(j["planned"]>0 and j["covered"]==j["planned"] and not j["failed"] for j in jobs.values())
     totals["jobs_failed"]=sum(j["failed"] for j in jobs.values())
@@ -2552,7 +2552,7 @@ def load_member_inventory_summary(catalogs):
         conn.close()
 
 
-def prepare_from_collector(catalogs,collector_client,on_progress,stop_event,mode="all"):
+def prepare_from_collector(catalogs,collector_client,on_progress,stop_event,mode="all",settings=None,job_id=None,prep_id=None):
     """Use the existing supervisor and DB lifecycle without starting a new UI."""
     with supervisor_lock():
         db=OICDatabase(DB_PATH)
@@ -2560,12 +2560,12 @@ def prepare_from_collector(catalogs,collector_client,on_progress,stop_event,mode
             db.initialize_schema()
             recover_old_runs(db)
             return run_prepare(db,catalogs=catalogs,collector_client=collector_client,
-                               on_progress=on_progress,stop_event=stop_event,mode=mode)
+                               on_progress=on_progress,stop_event=stop_event,mode=mode,settings=settings,job_id=job_id,prep_id=prep_id)
         finally:
             db.close()
 
 
-def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_event=None,mode="all",settings=None):
+def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_event=None,mode="all",settings=None,job_id=None,prep_id=None):
     monitor=PrepareMonitor(on_progress=on_progress)
     client=None
     status="FAILED"
@@ -2582,7 +2582,7 @@ def run_prepare(db,catalogs=None,collector_client=None,on_progress=None,stop_eve
     try:
         monitor.start()
         if mode=="plan":
-            ready=prepare_all(db,None,None,OUTPUT,log,emit=emit,catalogs=catalogs,mode=mode,settings=settings)
+            ready=prepare_all(db,None,None,OUTPUT,log,emit=emit,catalogs=catalogs,mode=mode,settings=settings,job_id=job_id,prep_id=prep_id)
             status="READY" if ready else "INCOMPLETE"
             return 0 if ready else 1
         ensure_shared_auth("AH",check_stop)
@@ -2745,16 +2745,16 @@ def notify_collection_progress(db,rid,on_progress):
             log(f"Monitor update unavailable: {type(exc).__name__}")
 
 
-def run_extraction(db,workers=None,stop_event=None,on_progress=None):
+def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None,catalogs=None):
     from oic_all_dim_prepare import PLANNER_VERSION,PLAN_POLICY,inventory_fingerprint,load_all_catalogs,matching_preparation
-    catalogs=load_all_catalogs()
-    prep=matching_preparation(db.conn,catalogs)
+    catalogs=load_all_catalogs() if catalogs is None else catalogs
+    prep=select_execution_plan(db,catalogs,prep_id)
     if not prep or prep["status"]!="READY":
         raise RuntimeError("Generate Job Plan before collection")
     summary=json.loads(prep["summary_json"] or "{}")
     if (summary.get("scope")!="WEB_ONLY" or summary.get("planner_version")!=PLANNER_VERSION
             or summary.get("plan_policy")!=PLAN_POLICY
-            or prep["catalog_hash"]!=inventory_fingerprint(catalogs)):
+            or not execution_plan_matches(db,prep,catalogs)):
         raise RuntimeError("Saved plan is not the current web-only scope; run --prepare first")
     settings=summary.get("plan_settings") or {}
     if workers is None:
@@ -2766,7 +2766,8 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None):
         progress=db.progress(prep["id"])
         log(f"No pending work | {progress}")
         return int(bool(failed_exports) or any(k in progress for k in ("FAILED","NEEDS_REPREPARE")))
-    ensure_shared_auth("AH",stop_event.is_set if stop_event is not None else lambda:False)
+    auth_cube=(settings.get("scope") or ["AH/FY"])[0].split("/")[0]
+    ensure_shared_auth(auth_cube,stop_event.is_set if stop_event is not None else lambda:False)
     rid=db.start_run(prep["id"],workers,min(workers,prep["concurrency"]),os.getpid(),psutil.Process().create_time())
     configure_log(OUTPUT/"runs"/rid/"run.log",console_output=on_progress is None)
     code=0
@@ -2803,6 +2804,208 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None):
     return code
 
 
+def export_catalog_excel(catalogs, destination=None, on_progress=None, stop=None):
+    """Export all web fields and saved members without authentication or HTTP."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.utils import get_column_letter
+    from oic_all_dim_prepare import classify_fields, saved_scope_matches, inventory_checkpoint
+    destination=Path(destination or PROJECT_ROOT/"output"/"catalog"/"OIC_CATALOG.xlsx")
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    temp=destination.with_name(destination.stem+"."+uuid.uuid4().hex+".tmp.xlsx")
+    conn=None
+    wb=Workbook()
+    wb.remove(wb.active)
+    headers=[
+        ("01 สรุปภาพรวม",["ประเภทประกันภัย","ชนิดปี","สถานะ Cube","จำนวนฟิลด์ทั้งหมด","จำนวนมุมมอง","จำนวนข้อมูล","รองรับ","ไม่รองรับ","ยังไม่ทราบการรองรับ","Verified","Unverified","Mapped","พร้อมใช้งาน","จำนวนมุมมองที่เก็บสมาชิกครบ","จำนวนสมาชิกที่คาดไว้","จำนวนสมาชิกที่เก็บได้","ความครบถ้วนของสมาชิก (%)"]),
+        ("02 มุมมอง (Dimensions)",["ประเภทประกันภัย","ชนิดปี","กลุ่มมุมมอง","ชื่อมุมมอง","สถานะ Cube","สถานะการรองรับ","สถานะการตรวจสอบ","พร้อมใช้งาน","จำนวนสมาชิกที่คาดไว้","จำนวนสมาชิกที่เก็บได้","สถานะสมาชิก","หมายเหตุ"]),
+        ("03 ข้อมูล (Measures)",["ประเภทประกันภัย","ชนิดปี","กลุ่มข้อมูล","ชื่อข้อมูล","สถานะ Cube","สถานะการรองรับ","สถานะการตรวจสอบ","พร้อมใช้งาน","ประเภทข้อมูล","รูปแบบการรวม","หน่วย","หมายเหตุ"]),
+        ("04 สมาชิก (Members)",["ประเภทประกันภัย","ชนิดปี","กลุ่มมุมมอง","ชื่อมุมมอง","รายการ","รายการแม่","ระดับ","ประเภทรายการ","สถานะสมาชิก"])]
+    sheets=[]
+    for name,columns in headers:
+        ws=wb.create_sheet(name)
+        ws.append(columns)
+        sheets.append(ws)
+
+    def check():
+        if stop and stop():
+            raise RuntimeError("Catalog export stopped")
+
+    row_counts={ws.title:1 for ws in sheets}
+
+    def append(ws,values):
+        row_counts[ws.title]+=1
+        row=row_counts[ws.title]
+        if row>1048576:
+            raise RuntimeError("Catalog exceeds Excel row limit; original file retained")
+        for col,value in enumerate(values,1):
+            cell=ws.cell(row,col,value)
+            if isinstance(value,str):
+                cell.data_type="s"
+
+    def clean_note(value):
+        # Do not expose technical names, credentials, payloads or raw server errors.
+        if not value:
+            return None
+        return "มีรายละเอียดการตรวจสอบใน Catalog เดิม"
+
+    try:
+        if DB_PATH.is_file():
+            conn=sqlite3.connect(DB_PATH.resolve().as_uri()+"?mode=ro",uri=True,timeout=10)
+            conn.row_factory=sqlite3.Row
+            conn.execute("BEGIN")
+            candidates=conn.execute("""SELECT id FROM oic_preparations
+                WHERE status IN ('READY','PREPARING') ORDER BY created_at DESC""").fetchall()
+        else:
+            candidates=[]
+        for cube,(profile,catalog,fields) in catalogs.items():
+            check()
+            if on_progress:
+                on_progress(f"EXPORT CATALOG / {cube}")
+            code,kind=cube.split("/")
+            availability=profile["availability"]
+            cube_status="UNAVAILABLE" if availability=="NOT_AVAILABLE" else availability
+            dimensions,measures=classify_fields(fields)
+            # Use one compatible snapshot per cube, not the sum of copied J inventories.
+            prep=None
+            best=-1
+            checkpoints={}
+            if conn:
+                for row in candidates:
+                    pid=row["id"]
+                    if not saved_scope_matches(conn,pid,{cube:catalogs[cube]}):
+                        continue
+                    if conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND cube=? AND error LIKE 'SOURCE_VERSION_CHANGED%' LIMIT 1",(pid,cube)).fetchone():
+                        continue
+                    cp={h:inventory_checkpoint(conn,pid,cube,h) for h in dimensions}
+                    score=sum(v["status"] in ("COMPLETE","EMPTY") for v in cp.values())
+                    if score>best or (score==best and sum(v["saved"] for v in cp.values())>sum(v["saved"] for v in checkpoints.values())):
+                        best,prep,checkpoints=score,pid,cp
+            counts={k:0 for k in ("SUPPORTED","UNSUPPORTED","UNKNOWN","VERIFIED","UNVERIFIED","MAPPED","READY")}
+            by_h={}
+            for field in fields:
+                typ=field["type"]
+                mdx=field.get("mdx")
+                status=field.get("status")
+                support="SUPPORTED" if status=="VERIFIED" else "UNSUPPORTED" if status=="UNSUPPORTED" else "UNKNOWN"
+                verification=status if status in ("VERIFIED","MAPPED","UNVERIFIED") else (
+                    field.get("reported_status") if field.get("reported_status") in ("VERIFIED","MAPPED","UNVERIFIED") else "UNKNOWN")
+                eligible=(status in ("VERIFIED","MAPPED") and mdx in (dimensions if typ=="DIMENSION" else measures))
+                ready=availability=="AVAILABLE" and eligible
+                counts[support]+=1
+                if verification in counts:
+                    counts[verification]+=1
+                counts["READY"]+=int(ready)
+                caption=field.get("caption") or field.get("display")
+                group=field.get("group_dimension") or field.get("dimension")
+                details=field.get("details") or {}
+                row=[code,kind,group,caption,cube_status,support,verification,"YES" if ready else "NO"]
+                note=clean_note(field.get("mapping_reason"))
+                if typ=="DIMENSION":
+                    cp=checkpoints.get(mdx)
+                    append(sheets[1],row+[cp["expected"] if cp else None,cp["saved"] if cp else None,
+                                           cp["status"] if cp else "UNKNOWN",note])
+                    if mdx in dimensions:
+                        by_h.setdefault(mdx,(group,caption))
+                else:
+                    saved={}
+                    if conn and prep and mdx:
+                        meta=conn.execute("SELECT metadata_json FROM oic_measures WHERE prep=? AND cube=? AND measure=?",
+                                          (prep,cube,mdx)).fetchone()
+                        if meta:
+                            saved=json.loads(meta[0]).get("live_metadata") or {}
+                    append(sheets[2],row+[saved.get("DATA_TYPE") or details.get("DATATYPE"),
+                        details.get("SUMMARYTYPE") or saved.get("MEASURE_AGGREGATOR"),
+                        details.get("UNIT") or saved.get("UNIT"),note])
+            expected=sum(v["expected"] for v in checkpoints.values()) if checkpoints and all(v["expected"] is not None for v in checkpoints.values()) else None
+            saved_count=sum(v["saved"] for v in checkpoints.values()) if prep else None
+            percentage=saved_count/expected if expected and saved_count is not None else None
+            append(sheets[0],[code,kind,cube_status,len(fields),sum(f["type"]=="DIMENSION" for f in fields),
+                sum(f["type"]=="MEASURE" for f in fields),counts["SUPPORTED"],counts["UNSUPPORTED"],counts["UNKNOWN"],
+                counts["VERIFIED"],counts["UNVERIFIED"],counts["MAPPED"],counts["READY"],
+                sum(v["status"] in ("COMPLETE","EMPTY") for v in checkpoints.values()),expected,saved_count,percentage])
+            if conn and prep:
+                for h,(group,caption) in by_h.items():
+                    check()
+                    for r in conn.execute("""SELECT m.caption,p.caption AS parent_caption,m.metadata_json,l.metadata_json AS level_json
+                        FROM oic_members m LEFT JOIN oic_members p ON p.prep=m.prep AND p.cube=m.cube
+                        AND p.hierarchy=m.hierarchy AND p.unique_name=m.parent
+                        LEFT JOIN oic_levels l ON l.prep=m.prep AND l.cube=m.cube
+                        AND l.hierarchy=m.hierarchy AND l.level=m.level
+                        WHERE m.prep=? AND m.cube=? AND m.hierarchy=? ORDER BY m.unique_name""",(prep,cube,h)):
+                        m=json.loads(r["metadata_json"])
+                        level=json.loads(r["level_json"] or "{}")
+                        typ="ALL" if m.get("is_all_member") else "CALCULATED" if m.get("is_calculated_member") else m.get("member_type")
+                        append(sheets[3],[code,kind,group,caption,r["caption"],r["parent_caption"],
+                            level.get("LEVEL_CAPTION") or m.get("level_number"),typ,checkpoints[h]["status"]])
+        sheets[0].column_dimensions["Q"].width=28
+        for i in range(2,sheets[0].max_row+1):
+            sheets[0].cell(i,17).number_format="0.00%"
+        palette={"AVAILABLE":"D9EAD3","SUPPORTED":"D9EAD3","VERIFIED":"D9EAD3","YES":"D9EAD3","COMPLETE":"D9EAD3","EMPTY":"D9EAD3",
+                 "MAPPED":"FFF2CC","UNVERIFIED":"FFF2CC","UNKNOWN":"FFF2CC","PENDING":"FFF2CC",
+                 "UNSUPPORTED":"F4CCCC","UNAVAILABLE":"F4CCCC","FAILED":"F4CCCC","NO":"F4CCCC"}
+        for ws in sheets:
+            check()
+            ws.freeze_panes="A2"
+            ws.auto_filter.ref=ws.dimensions
+            ws.sheet_view.showGridLines=False
+            for cell in ws[1]:
+                cell.fill=PatternFill("solid",fgColor="17365D")
+                cell.font=Font(color="FFFFFF",bold=True)
+                cell.alignment=Alignment(wrap_text=True,vertical="center")
+            ws.row_dimensions[1].height=36
+            for idx,col in enumerate(ws.iter_cols(),1):
+                width=max(len(str(c.value or "")) for c in col)
+                ws.column_dimensions[get_column_letter(idx)].width=max(15,min(48,width+4))
+            for row in ws.iter_rows(min_row=2):
+                if row[0].row%2==0:
+                    for cell in row:
+                        cell.fill=PatternFill("solid",fgColor="EEF3F9")
+            if ws.max_row>1:
+                status_cols={sheets[0].title:(3,),sheets[1].title:(5,6,7,8,11),
+                             sheets[2].title:(5,6,7,8),sheets[3].title:(9,)}[ws.title]
+                for idx in status_cols:
+                    letter=get_column_letter(idx)
+                    for label,color in palette.items():
+                        ws.conditional_formatting.add(f"{letter}2:{letter}{ws.max_row}",
+                            CellIsRule(operator="equal",formula=['"'+label+'"'],fill=PatternFill("solid",fgColor=color)))
+        check()
+        wb.save(temp)
+        check()
+        os.replace(temp,destination)
+        return {"path":str(destination),"sheets":{ws.title:ws.max_row-1 for ws in sheets}}
+    finally:
+        if conn:
+            conn.close()
+        wb.close()
+        temp.unlink(missing_ok=True)
+
+
+def execution_plan_matches(db,prep,catalogs):
+    from oic_all_dim_prepare import inventory_fingerprint, saved_scope_matches, selected_cubes
+    summary=json.loads(prep["summary_json"] or "{}")
+    settings=summary.get("plan_settings") or {}
+    try:
+        if settings.get("scope"):
+            selected=selected_cubes(catalogs,settings)
+            return saved_scope_matches(db.conn,prep["id"],selected)
+        return prep["catalog_hash"]==inventory_fingerprint(catalogs)
+    except (ValueError,KeyError):
+        return False
+
+
+def select_execution_plan(db,catalogs,prep_id=None):
+    if prep_id:
+        return db.get_preparation(prep_id)
+    rows=[dict(row) for row in db.conn.execute("""SELECT * FROM oic_preparations
+        WHERE status='READY' AND json_extract(summary_json,'$.plan_policy')='ROUND_ROBIN_PAGED'
+        AND EXISTS (SELECT 1 FROM oic_jobs WHERE prep=oic_preparations.id)
+        ORDER BY created_at DESC""") if execution_plan_matches(db,row,catalogs)]
+    if len(rows)>1:
+        raise RuntimeError("Multiple saved plans; specify --prep-id or select a J in Main UI")
+    return rows[0] if rows else None
+
 def build_parser():
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
@@ -2812,10 +3015,11 @@ def build_parser():
     group.add_argument("--status",action="store_true")
     group.add_argument("--export-only",action="store_true")
     parser.add_argument("--workers",type=int,default=None)
-    parser.add_argument("--years-per-request",type=int,default=1)
-    parser.add_argument("--members-per-request",type=int,default=20)
-    parser.add_argument("--timeout",type=int,default=60)
-    parser.add_argument("--delay",type=float,default=1.0)
+    parser.add_argument("--prep-id",help="Select an existing preparation")
+    parser.add_argument("--years-per-request",type=int,default=YEARS_PER_REQUEST)
+    parser.add_argument("--members-per-request",type=int,default=MEMBERS_PER_REQUEST)
+    parser.add_argument("--timeout",type=int,default=COLLECTION_TIMEOUT)
+    parser.add_argument("--delay",type=float,default=REQUEST_DELAY)
     group.add_argument("--monitor",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--worker-id",type=int,help=argparse.SUPPRESS)
     parser.add_argument("--run-id",help=argparse.SUPPRESS)
@@ -2839,7 +3043,7 @@ def main():
         db=OICDatabase(DB_PATH)
         try:
             db.initialize_schema()
-            prep=db.latest_preparation()
+            prep=db.get_preparation(args.prep_id) if args.prep_id else db.latest_preparation()
             if not prep:
                 log("No preparation yet")
             else:
@@ -2856,14 +3060,14 @@ def main():
             recover_old_runs(db)
             if args.export_only:
                 from oic_all_dim_prepare import load_all_catalogs,matching_preparation
-                prep=matching_preparation(db.conn,load_all_catalogs())
+                prep=select_execution_plan(db,load_all_catalogs(),args.prep_id)
                 if not prep:
                     raise RuntimeError("No matching preparation")
                 return export_consolidated_excel(db,prep["id"])
             from oic_all_dim_prepare import plan_settings
             settings=plan_settings(args.workers or DEFAULT_WORKERS,args.years_per_request,
                                    args.members_per_request,args.timeout,args.delay)
-            return run_prepare(db,mode="members" if args.refresh_members else "plan" if args.job_plan else "all",settings=settings) if (args.prepare or args.refresh_members or args.job_plan) else run_extraction(db,args.workers)
+            return run_prepare(db,mode="members" if args.refresh_members else "plan" if args.job_plan else "all",settings=settings) if (args.prepare or args.refresh_members or args.job_plan) else run_extraction(db,args.workers,prep_id=args.prep_id)
         finally:
             db.close()
 

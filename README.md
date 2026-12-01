@@ -179,13 +179,13 @@ python oic_collector.py
 
 The Main Collector remains the entry point. REFRESH CATALOG, CHECK VERIFIED
 and REFRESH MEMBER use the existing web-only catalog and member inventory.
-Use JOB PLAN to generate deterministic round-robin jobs and exact member/year
-pages locally. No HTTP calls, benchmark or new member discovery are needed
+Use JOB DESIGNER to APPLY a configuration, then JOB PLAN to generate deterministic
+round-robin jobs and exact member/year pages locally. No HTTP calls, benchmark or new member discovery are needed
 for a complete compatible inventory. A previous full-first plan is preserved:
 the paged preparation copies inventory within the same SQLite database.
 Previously committed full-first requests do not count as completed paged requests.
 
-Defaults: 4 workers, 1 year and 20 members per request, all supported native
+Defaults for new jobs: 8 workers, 1 year and 60 members per request, all supported native
 measures, 60-second collection timeout and 1-second delay. All HTTP sessions
 use curl_cffi. START COLLECTION uses the worker count saved in the plan.
 
@@ -197,7 +197,7 @@ python oic_parallel.py --prepare
 python oic_parallel.py
 python oic_parallel.py --status
 python oic_parallel.py --export-only
-# Optional custom plan (changes create a separate preparation when needed):
+# Optional independent CLI plan (UI job edits preserve existing preparation):
 python oic_parallel.py --prepare --workers 2 --years-per-request 1 --members-per-request 20 --timeout 60 --delay 1
 python oic_parallel.py --workers 2
 ```
@@ -288,3 +288,62 @@ is required.
 Live OIC/Selenium behavior, browser cleanup on Windows, stop/resume, and unattended
 recovery still require runtime verification. The supervisor does not guarantee
 recovery from invalid credentials, locked accounts, or persistent server rejection.
+
+## Phase 2 — JOB DESIGNER, job queue and catalog export
+
+Start with `python oic_collector.py` (or the existing launcher). Stop previous
+collectors and their workers before upgrading. Keep the existing database,
+catalog, member inventory, raw XML, and .env; do not reset output.
+
+1. Open **JOB DESIGNER**. Defaults for a new J are W8 / Y1 / X60 / timeout 60s /
+   delay 1s. Choose all executable measures and all available cubes by default.
+   The FY/UY/AY matrix supports whole-category, whole-year and individual cube
+   selection. N/A means the cube is known unavailable; CATALOG REQUIRED means
+   the local catalog is missing or not ready. RESET restores defaults; CANCEL
+   discards edits. APPLY validates settings and saves a numbered J to PENDING JOBS.
+2. Use EDIT, REMOVE, UP and DOWN to manage pending entries. Duplicate
+   configurations are rejected; overlapping independent jobs require a second
+   APPLY to confirm. Removing a job removes only its list entry, never collected
+   data. Job configurations are stored atomically in `output/applied_jobs.json`;
+   custom Q configurations retain their existing storage.
+3. **JOB PLAN** prepares pending Js in order using local GETSTRUCTURE fields
+   and saved member inventories. No GenToken, login, XMLA, or member discovery
+   is performed. Only selected cubes are planned. A job requiring a catalog
+   or incomplete inventory stays pending. Refresh those local inputs with
+   the existing catalog/member workflow when needed.
+4. The APPLIED list contains ready Q and J entries. **RUN QUERIES** runs Q
+   entries with the existing custom query engine. **START COLLECTION** runs
+   ready Js sequentially, using each saved preparation and its own settings;
+   no overlapping collection processes are created. STOP prevents the next
+   job from starting. RESUME dispatches the selected Q or J to its original
+   engine and saved plan. A partially failed J stops the collection queue.
+5. On the first launch, a single compatible existing READY legacy preparation
+   is adopted as J001 without regenerating any requests. If multiple legacy
+   plans exist, choose the intended preparation in JOB DESIGNER and select
+   ADOPT PLAN. CLI can also select a preparation explicitly. Use
+   `python oic_all_dim.py --status --prep-id <id>` to inspect it and
+   `python oic_all_dim.py --prep-id <id>` to resume. CLI execution/export
+   requires an explicit ID when more than one compatible READY plan exists.
+6. To change W/X/Y/timeout/delay for an existing J, STOP and let workers and
+   Excel export finish. Select J and EDIT J, APPLY, then JOB PLAN. The same
+   preparation is retained. Worker count changes update round-robin assignment;
+   X/Y changes replace only uncollected pages in an atomic SQLite transaction.
+   COMMITTED and EMPTY rows, existing observations, and raw XML remain intact.
+   Requests with a saved response or recovery-extended timeout are retained for the existing replay/retry mechanism.
+   FAILED requests remain visible; changing settings does not silently reset
+   terminal failures. A different cube scope requires a separate J.
+7. **EXPORT CATALOG** is independent of the collection Excel. It reads local
+   catalogs and compatible SQLite inventory without login or network calls.
+   It writes `output/catalog/OIC_CATALOG.xlsx` (01 สรุปภาพรวม, 02 มุมมอง
+   (Dimensions), 03 ข้อมูล (Measures), 04 สมาชิก (Members)).
+   Includes unsupported, unverified, mapped and verified fields, Thai captions,
+   parent captions, inventory counts, status colors, freeze panes and filters.
+   Missing metadata is left blank or UNKNOWN; technical identifiers are not
+   exported. A failed save retains the previous workbook.
+
+The existing authentication supervisor, JWT renewal, curl_cffi transport,
+member discovery, Round Robin and request split/retry engine remain in use.
+Collection Excel is still generated by the supervisor after a job finishes
+or is stopped, not during normal worker execution. No database schema change
+or new Python dependency is required. Runtime verification on Windows with a
+real saved preparation and OIC session is still necessary.

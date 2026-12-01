@@ -157,7 +157,7 @@ class OICDatabase:
     def preparation(self, fingerprint):
         with self.transaction():
             row = self.conn.execute(
-                "SELECT * FROM oic_preparations WHERE catalog_hash=? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM oic_preparations WHERE catalog_hash=? AND json_extract(summary_json,'$.job_id') IS NULL ORDER BY created_at DESC LIMIT 1",
                 (fingerprint,)).fetchone()
             if row and row["status"] in ("PREPARING", "READY"):
                 return dict(row)
@@ -166,12 +166,12 @@ class OICDatabase:
                               (pid, fingerprint, time.time()))
             return dict(self.conn.execute("SELECT * FROM oic_preparations WHERE id=?", (pid,)).fetchone())
 
-    def clone_inventory(self, source, fingerprint):
+    def clone_inventory(self, source, fingerprint, summary=None, scope=None):
         """Copy only catalog/member inventory, leaving original extraction intact."""
         prep=uuid.uuid4().hex
         with self.transaction():
-            self.conn.execute("INSERT INTO oic_preparations(id,catalog_hash,status,created_at) VALUES(?,?,'PREPARING',?)",
-                              (prep,fingerprint,time.time()))
+            self.conn.execute("INSERT INTO oic_preparations(id,catalog_hash,status,created_at,summary_json) VALUES(?,?,'PREPARING',?,?)",
+                              (prep,fingerprint,time.time(),canonical(summary or {})))
             for table,columns in (
                 ("oic_cubes","cube,profile_json"),
                 ("oic_fields","cube,field_id,field_json"),
@@ -182,8 +182,16 @@ class OICDatabase:
                 ("oic_profiles","cube,profile,metadata_json"),
             ):
                 where=" AND profile LIKE 'DISCOVERY_METADATA:%'" if table=="oic_profiles" else ""
-                self.conn.execute(f"INSERT INTO {table}(prep,{columns}) SELECT ?,{columns} FROM {table} WHERE prep=?"+where,(prep,source))
+                args=[prep,source]
+                if scope is not None:
+                    where+=" AND cube IN ("+",".join("?" for _ in scope)+")"
+                    args.extend(scope)
+                self.conn.execute(f"INSERT INTO {table}(prep,{columns}) SELECT ?,{columns} FROM {table} WHERE prep=?"+where,args)
             return dict(self.conn.execute("SELECT * FROM oic_preparations WHERE id=?",(prep,)).fetchone())
+
+    def get_preparation(self, prep):
+        row = self.conn.execute("SELECT * FROM oic_preparations WHERE id=?", (prep,)).fetchone()
+        return dict(row) if row else None
 
     def latest_preparation(self):
         row = self.conn.execute("SELECT * FROM oic_preparations ORDER BY created_at DESC LIMIT 1").fetchone()
@@ -589,6 +597,62 @@ class OICDatabase:
                            "DISK_FULL","RATE_LIMITED","SERVER_UNAVAILABLE"):
                 self.conn.execute("""UPDATE oic_requests SET status='RETRY',attempts=0,available_at=0
                     WHERE prep=? AND status='FAILED' AND error LIKE ?""",(prep,prefix+"%"))
+
+    def apply_plan_settings(self, prep, settings, *, replacements=None, retire=(), job_id=None):
+        """Change one idle plan atomically; never touch successful requests."""
+        with self.transaction():
+            current = self.get_preparation(prep)
+            if not current or current["status"] != "READY":
+                raise RuntimeError("Plan is not READY")
+            if self.conn.execute("SELECT 1 FROM oic_runs WHERE prep=? AND state IN ('STARTING','RUNNING','STOPPING')", (prep,)).fetchone() or self.conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND status='RUNNING'", (prep,)).fetchone():
+                raise RuntimeError("Stop all workers before editing the plan")
+            if self.conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND (status='NEEDS_REPREPARE' OR error LIKE 'SOURCE_VERSION_CHANGED%')", (prep,)).fetchone():
+                raise RuntimeError("Source or request scope requires review before replan")
+            before = self.coverage(prep)
+            summary = json.loads(current["summary_json"])
+            old = summary["plan_settings"]
+            jobs = self.conn.execute("SELECT id,scope_json FROM oic_jobs WHERE prep=?", (prep,)).fetchall()
+            for job, raw in jobs:
+                scope = json.loads(raw)
+                scope.update({k:v for k,v in settings.items() if k != "scope"})
+                scope["worker_id"] = (scope["job_index"] - 1) % settings["workers"] + 1
+                self.conn.execute("UPDATE oic_jobs SET scope_json=? WHERE prep=? AND id=?", (canonical(scope),prep,job))
+            if replacements is not None:
+                for rid in retire:
+                    cur = self.conn.execute("""UPDATE oic_requests SET status='REPLACED',error='REPLAN: '||coalesce(error,''),
+                        owner=NULL,lease=NULL,expires=NULL
+                        WHERE prep=? AND id=? AND status IN ('PENDING','RETRY')""", (prep,rid))
+                    if cur.rowcount != 1:
+                        raise RuntimeError("Remaining request changed during replan")
+                for r in replacements:
+                    old_row = self.get_request(r["id"])
+                    if old_row:
+                        raise RuntimeError("Request identity collision during replan")
+                    self.conn.execute("""INSERT INTO oic_requests
+                        (id,prep,job,cube,parent,scope_json,mdx,payload,payload_hash,timeout,potential_cells,status)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING')""",
+                        (r["id"],prep,r["job"],r["cube"],r.get("parent"),canonical(r["scope"]),
+                         r["mdx"],r["payload"],digest(r["payload"]),r["timeout"],r["potential_cells"]))
+            # Preserve a special timeout already granted by recovery.
+            for row in self.conn.execute("""SELECT r.id,r.scope_json,r.timeout,j.scope_json
+                FROM oic_requests r JOIN oic_jobs j ON j.prep=r.prep AND j.id=r.job
+                WHERE r.prep=? AND r.status IN ('PENDING','RETRY','STANDBY')""",(prep,)).fetchall():
+                rid,raw,timeout,job_raw = row
+                scope=json.loads(raw)
+                js=json.loads(job_raw)
+                scope.update(workers=settings["workers"],worker_id=js["worker_id"],
+                             delay=settings["delay"])
+                new_timeout = max(timeout,settings["timeout"]) if timeout > old["timeout"] else settings["timeout"]
+                scope["timeout"]=new_timeout
+                self.conn.execute("UPDATE oic_requests SET scope_json=?,timeout=? WHERE id=?",
+                                  (canonical(scope),new_timeout,rid))
+            after = self.coverage(prep)
+            if before != after:
+                raise RuntimeError("Replan changed planned or covered cells; rolled back")
+            summary.update(job_id=job_id or summary.get("job_id"),plan_settings=settings,coverage=after,requests=self.progress(prep),
+                           recommended_concurrency=settings["workers"])
+            self.finalize_preparation(prep,"READY",summary,settings["workers"])
+        return summary
 
     def coverage(self,prep):
         # Replaced parents and standby children are alternative representations,

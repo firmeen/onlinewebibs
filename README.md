@@ -240,8 +240,10 @@ The collector uses the existing GenToken endpoint before JWT expiry (60-second
 margin), with a shared process lock and atomic .env updates. A confirmed expired
 session pauses new requests and lets active HTTP requests drain. The supervisor
 runs the existing oic_auth.py once and resumes from existing checkpoints.
-If login fails, WAITING_AUTH allows manual AUTO AUTH retry or STOP. Network
-errors and permission errors are not reasons to repeatedly log in.
+The independent auth supervisor retries transient recovery failures automatically.
+WAITING_AUTH is reserved for errors requiring user intervention; AUTO AUTH requests
+an immediate eligible retry. Network errors and permission errors alone are not
+reasons to repeatedly log in.
 The UI reads shared credentials during collection; authentication status contains
 timestamps and counters, not secrets. STOP/Ctrl+C retain the existing final Excel
 export behavior. JOB PLAN remains offline.
@@ -249,3 +251,40 @@ export behavior. JOB PLAN remains offline.
 Phase 1 does not change worker defaults, request size, scopes, plan IDs, raw XML,
 or the clean Thai collection Excel. Phase 2 designer/catalog export is excluded.
 Authentication needs verification against the actual OIC session and Windows Chrome.
+
+
+### Independent authentication recovery
+
+The existing collection supervisor still checks JWT expiry, refreshes via GenToken,
+and controls worker claims/HTTP slots. Only when recovery is needed does it launch
+`oic_auth_supervisor.py` as a separate Python process. Workers remain paused until
+the child exits successfully and shared credentials are validated. The child runs
+`oic_auth.py` with the same Python interpreter as the collector (no BAT pause).
+Existing standalone `python oic_auth.py` and `START_OIC_AUTH.bat` remain supported;
+do not launch them concurrently with an active collection.
+
+- Transient errors retry after 60, 120, 240, then up to 300 seconds between attempts.
+  Server Retry-After takes precedence. Explicit account/configuration errors and
+  repeated ambiguous login failures require manual intervention (three ambiguous
+  failures). A valid GenToken session is reused instead of unnecessarily logging in.
+- Each supervised browser attempt has a dedicated local Chrome profile. A failed
+  attempt closes its own browser/driver; the last successful browser may remain
+  open until the next login. Unrelated Chrome windows are not terminated.
+- `AUTH_VALIDATING`, `RELOGIN_RUNNING`, `AUTH_RETRY_WAIT` and `WAITING_AUTH` describe
+  recovery; AUTO AUTH requests retry in the waiting states, without spawning a
+  second login. STOP cancels recovery and preserves the normal collection shutdown.
+- `output/oic_all_dim/auth_status.json` shows current status, retry time, attempt
+  counts and last failure. `output/oic_all_dim/auth_recovery.log` records dated,
+  rotating, credential-free diagnostic events. Supervised profiles are runtime
+  data under `output/oic_all_dim/auth_profiles`; do not commit or share them.
+
+Upgrade only after stopping the old collector and its workers. Keep the existing
+`output/oic_all_dim/oic.db`, raw XML, catalog, job plan and `.env`. Open
+`python oic_collector.py` and choose START COLLECT to continue the ready existing
+plan; use RESUME for a previous selected-query batch. Do not regenerate the job
+plan solely for this authentication update. No new database schema or dependency
+is required.
+
+Live OIC/Selenium behavior, browser cleanup on Windows, stop/resume, and unattended
+recovery still require runtime verification. The supervisor does not guarantee
+recovery from invalid credentials, locked accounts, or persistent server rejection.

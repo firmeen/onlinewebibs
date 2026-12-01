@@ -2458,6 +2458,1080 @@ def job_statuses(jobs):
 # TERMINAL APPLICATION
 # ============================================================
 
+def _shared_all_collection_worker(self,jobs,catalogs):
+    outcomes=[]
+    error=None
+    jid=None
+    try:
+        from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_extraction
+        from oic_all_dim_prepare import normalize_settings
+        with supervisor_lock():
+            db=OICDatabase(DB_PATH)
+            try:
+                db.initialize_schema()
+                recover_old_runs(db)
+                latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                if any(latest.get(job["job_id"])!=job for job in jobs):
+                    raise RuntimeError("Job queue changed; start again")
+                for index,job in enumerate(jobs,1):
+                    if self.stop_event.is_set():
+                        break
+                    jid=job["job_id"]
+                    prep=job["preparation_id"]
+                    saved=db.get_preparation(prep)
+                    if not saved or saved["status"]!="READY":
+                        raise RuntimeError(f"{jid}: JOB PLAN REQUIRED")
+                    stored=normalize_settings(json.loads(saved["summary_json"])["plan_settings"])
+                    if not stored.get("scope"):
+                        stored["scope"]=[k for k in catalogs if db.conn.execute(
+                            "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
+                    if stored!=job["config"]:
+                        raise RuntimeError(f"{jid}: configuration differs from saved plan; JOB PLAN REQUIRED")
+                    self.call_from_thread(self.job_operation_started,jid,f"START COLLECTION {index}/{len(jobs)}")
+                    result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
+                        on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
+                    active=bool(db.active_runs())
+                    summary=json.loads(db.get_preparation(prep)["summary_json"])
+                    export=summary.get("excel_export",{})
+                    state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() else "PARTIAL" if result else "COMPLETED"
+                    outcomes.append((jid,state,export.get("status","-")))
+                    jid=None
+                    if state!="COMPLETED":
+                        break
+            finally:
+                db.close()
+    except Exception as exc:
+        error=str(exc)
+        if jid:
+            outcomes.append((jid,"ERROR","-"))
+    finally:
+        self.call_from_thread(self.all_collection_finished,outcomes,len(jobs),error)
+
+def _shared_prepare_pending_jobs_worker(self,pending,catalogs):
+    from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_prepare
+    errors=[]
+    completed=0
+    stopped=False
+    try:
+        with supervisor_lock():
+            db=OICDatabase(DB_PATH)
+            try:
+                db.initialize_schema()
+                recover_old_runs(db)
+                latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                if any(latest.get(job["job_id"])!=job for job in pending):
+                    raise RuntimeError("Pending job queue changed; start JOB PLAN again")
+                for job in pending:
+                    if self.stop_event.is_set():
+                        stopped=True
+                        break
+                    jid=job["job_id"]
+                    self.call_from_thread(self.job_operation_started,jid,"PREPARING")
+                    summary={}
+                    def persist(**changes):
+                        with applied_list_write_lock(JOB_LIST_PATH):
+                            data=read_applied_jobs()
+                            item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
+                            if not item or item["config"]!=job["config"] or item["status"]!="PENDING":
+                                raise RuntimeError(f"{jid} changed during preparation")
+                            item.update(changes)
+                            item["updated_at"]=datetime.now(timezone.utc).isoformat()
+                            save_applied_jobs(JOB_LIST_PATH,data)
+                    def progress(event,**data):
+                        if event=="preparation_created":
+                            persist(preparation_id=data["preparation_id"],error=None)
+                        elif event=="summary":
+                            summary.update(data["summary"])
+                        self.call_from_thread(self.prepare_progress,event,data)
+                    try:
+                        result=run_prepare(db,catalogs=catalogs,on_progress=progress,stop_event=self.stop_event,
+                            mode="plan",settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
+                        if result==130:
+                            stopped=True
+                            break
+                        prep=summary.get("preparation")
+                        saved=db.get_preparation(prep) if prep else None
+                        if result==0 and saved and saved["status"]=="READY":
+                            persist(preparation_id=prep,status="READY",error=None)
+                            completed+=1
+                        else:
+                            raise ValueError("Plan incomplete")
+                    except ValueError as exc:
+                        persist(error=str(exc))
+                        errors.append(f"{jid}: {exc}")
+                    self.call_from_thread(self.poll_jobs,True)
+            finally:
+                db.close()
+    except Exception as exc:
+        errors.append(str(exc))
+    finally:
+        self.call_from_thread(self.pending_jobs_finished,completed,errors,stopped or self.stop_event.is_set(),len(pending))
+
+def _shared_export_catalog_worker(self,catalogs):
+    from oic_all_dim import export_catalog_excel,supervisor_lock
+    result=None
+    error=None
+    try:
+        with supervisor_lock():
+            result=export_catalog_excel(catalogs,on_progress=lambda message:self.call_from_thread(
+                self.catalog_export_progress,message),stop=self.stop_event.is_set)
+    except Exception as exc:
+        error=str(exc)
+    finally:
+        self.call_from_thread(self.export_catalog_finished,result,error)
+
+def _shared_prepare_dimensions_worker(self, catalogs, cookie, token, mode="members") -> None:
+    client = None
+    result = 1
+    error = None
+    failed = False
+    try:
+        from oic_all_dim import (prepare_from_collector, authentication_lock,
+                                 credential_values, publish_credentials, CollectionError, log)
+        # Use the existing native curl discovery client; it publishes credentials under the shared lock.
+        # Plan-only mode remains fully offline.
+        result = prepare_from_collector(catalogs, client,
+            lambda event, **data: self.call_from_thread(self.prepare_progress, event, data),
+            self.stop_event,mode=mode)
+    except Exception as exc:
+        failed = True
+        error = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__
+    finally:
+        try:
+            if client is not None:
+                client.close()
+        finally:
+            self.call_from_thread(self.prepare_finished, result, error, failed)
+
+def _shared_catalog_workflow_worker(self,mode,cookie,token):
+    client=None
+    errors=[]
+    snapshot=None
+    try:
+        from oic_verify_fields import OICClient as VerifyClient, verify_saved_catalog, safe_error
+        from oic_all_dim import ensure_shared_auth,recover_session,needs_auth_recovery,credential_values
+        cookie,token=ensure_shared_auth("AH",self.stop_event.is_set)
+        client=VerifyClient(cookie,token)
+        client.shared_auth=True
+        client.auth_stop=self.stop_event.is_set
+        for phase in (("catalog","verify") if mode=="all" else (mode,)):
+            for code in QUERY_PROFILES:
+                for kind in CUBE_TYPES:
+                    if self.stop_event.is_set():
+                        return
+                    key=f"{code}/{kind}"
+                    while not self.stop_event.is_set():
+                        try:
+                            if phase=="catalog":
+                                self.call_from_thread(self.catalog_phase,"REFRESH CATALOG",key)
+                                if jwt_info(client.token)["status"]!="VALID" or int(decode_jwt_payload(client.token).get("exp",0))<=time.time()+120:
+                                    client.refresh_token(code)
+                                catalog=discover_fields(code,client.token,client.cookie,cube_type=kind)
+                                current=load_web_catalog(code,kind)
+                                self.call_from_thread(self.catalog_discovery_event,code,kind,current,None)
+                                if any("incomplete XMLA metadata" in str(e) for e in catalog.get("errors",[])):
+                                    errors.append(key+" incomplete metadata")
+                            else:
+                                self.call_from_thread(self.catalog_phase,"CHECK VERIFIED",key)
+                                current=load_web_catalog(code,kind)
+                                if not current.get("web_scope_ready"):
+                                    if cube_status(code,kind)["status"]=="NOT_AVAILABLE":
+                                        break
+                                    raise ValueError("Missing web catalog; refresh first")
+                                current=verify_saved_catalog(client,code,kind,current,
+                                    stop=self.stop_event.is_set,
+                                    progress=lambda n,total: self.call_from_thread(self.catalog_field_progress,key,n,total) if n==total or n%25==0 else None)
+                                self.call_from_thread(self.catalog_discovery_event,code,kind,current,None)
+                        except Exception as exc:
+                            if self.stop_event.is_set():
+                                return
+                            if needs_auth_recovery(exc,client.token):
+                                cookie,token=recover_session(self.stop_event.is_set)
+                                client.close()
+                                client=VerifyClient(cookie,token)
+                                client.shared_auth=True
+                                client.auth_stop=self.stop_event.is_set
+                                continue
+                            error=safe_error(exc,(cookie,token,client.cookie,client.token))
+                            if cube_status(code,kind)["status"]=="NOT_AVAILABLE" and not any(x in error.upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
+                                self.call_from_thread(self.info,key+" | NOT AVAILABLE","warning")
+                                break
+                            errors.append(key+": "+error[:180])
+                            self.call_from_thread(self.catalog_discovery_event,code,kind,None,error[:180])
+                            if any(x in error.upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
+                                return
+                        break
+            if errors:
+                break
+        if mode in ("all","verify") and not self.stop_event.is_set() and not errors:
+            try:
+                export_verified_catalogs()
+            except (OSError,ValueError) as exc:
+                self.call_from_thread(self.info,"Local verification saved; bundle export failed: "+type(exc).__name__,"warning")
+    except Exception as exc:
+        errors.append(str(exc)[:180])
+    finally:
+        if client is not None:
+            try:
+                if client.token and (client.token!=token or client.cookie!=cookie) and not any(x in " ".join(errors).upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
+                    self.call_from_thread(self.collection_auth_updated,client.token,client.cookie,False)
+            finally:
+                client.close()
+        try:
+            from oic_all_dim_prepare import load_all_catalogs
+            snapshot=load_all_catalogs()
+        except Exception as exc:
+            errors.append(str(exc)[:180])
+        self.call_from_thread(self.catalog_refresh_finished,snapshot,mode,errors)
+
+
+# OpenTUI process protocol. Collection algorithms remain in the existing modules.
+UI_PROTOCOL_VERSION = 1
+UI_ENTRY_PATH = BASE_DIR / "oic_ui.tsx"
+UI_COMMAND_MAX_BYTES = 262144
+UI_MESSAGE_MAX_BYTES = 16777216
+YEAR_LABELS = {"FY":"ปีบัญชี","UY":"ปีรับประกัน","AY":"ปีอุบัติเหตุ"}
+
+
+def ui_revision(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return "missing"
+
+
+def ui_digest(value):
+    return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()
+
+
+def ui_safe_text(value):
+    text=str(value)
+    env=read_env()
+    for key in ("OIC_BEARER_TOKEN","OIC_COOKIE","USER","PASSWORD"):
+        secret=env.get(key)
+        if secret and len(secret)>=4:
+            text=text.replace(secret,"[redacted]")
+    text=re.sub(r"(?i)Bearer\s+[A-Za-z0-9_.+/=-]+","Bearer [redacted]",text)
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]"," ",text)[:2000]
+
+
+class UIError(ValueError):
+    def __init__(self,code,message,details=None):
+        super().__init__(message)
+        self.code=code
+        self.details=details
+
+
+def ui_query_config(draft):
+    code,kind=draft["category"],draft["year_type"]
+    if code not in QUERY_PROFILES or kind not in CUBE_TYPES:
+        raise UIError("INVALID_CONFIG","Invalid cube")
+    catalog=load_catalog(code,kind)
+    if draft.get("catalog_revision")!=ui_digest(catalog):
+        raise UIError("STALE_REVISION","Catalog changed; reload fields")
+    if cube_status(code,kind)["status"]=="NOT_AVAILABLE":
+        raise UIError("CUBE_UNAVAILABLE","Cube is not available")
+    fields={f["id"]:f for f in catalog["fields"]}
+    selections={a:list(draft[k]) for a,k in (("x","rows"),("y","columns"),("measures","measures"))}
+    selected=[]
+    for axis,ids in selections.items():
+        for fid in ids:
+            field=fields.get(fid)
+            if not field or field.get("status") not in ("MAPPED","VERIFIED") or not field.get("mdx"):
+                raise UIError("FIELD_NOT_SELECTABLE","Selected field is not executable")
+            if field["type"]!=("MEASURE" if axis=="measures" else "DIMENSION"):
+                raise UIError("FIELD_NOT_SELECTABLE","Field type mismatch")
+            selected.append({k:field[k] for k in ("id","mdx","caption","type","status")})
+    profile=cube_profile(code,kind)
+    config=dict(schema_version=SCHEMA_VERSION,code=code,cube_type=kind,cube=profile["cube"],
+                catalog=profile["catalog"],selection_ids=selections,selected_fields=selected,filters=[],
+                workers=ui_int(draft["workers"]),x_chunk=ui_int(draft["x_chunk"]),y_chunk=ui_int(draft["y_chunk"]),
+                timeout=60,delay=1.0)
+    config.update({a:[fields[f]["mdx"] for f in ids] for a,ids in selections.items()})
+    if len({x.casefold() for x in config["x"]+config["y"]})!=len(config["x"]+config["y"]) or len({x.casefold() for x in config["measures"]})!=len(config["measures"]):
+        raise UIError("INVALID_CONFIG","Duplicate mapping")
+    return validate_query(config,catalog)
+
+
+def ui_int(value):
+    if type(value) is int:
+        return value
+    if not isinstance(value,str) or not re.fullmatch(r"[0-9]+",value):
+        raise UIError("INVALID_CONFIG","Expected a whole number")
+    return int(value)
+
+
+def ui_job_config(config,catalogs):
+    from oic_all_dim_prepare import plan_settings
+    result=plan_settings(ui_int(config["workers"]),ui_int(config["years_per_request"]),
+        ui_int(config["members_per_request"]),ui_int(config["timeout"]),float(config["delay"]),config["scope"])
+    if not result.get("scope") or any(k not in catalogs or catalogs[k][0]["availability"]!="AVAILABLE" for k in result["scope"]):
+        raise UIError("CUBE_UNAVAILABLE","Select available cubes")
+    return result
+
+
+class OICBackend:
+    """One coordinator per terminal. Shared worker functions are also used by legacy UI."""
+    def __init__(self,args,emit):
+        self.args=args
+        self.emit=emit
+        self.mode="job" if args.job_designer else "query" if args.designer else "main"
+        self.query_path=(BASE_DIR/args.selection_file).resolve()
+        self.job_path=Path(args.jobs_file).resolve()
+        self.stop_event=threading.Event()
+        self.shutdown_event=threading.Event()
+        self.lock=threading.RLock()
+        self.operation_thread=None
+        self.operation_id=None
+        self.operation_kind="NONE"
+        self.progress={}
+        self.result=None
+        self.active_job_id=None
+        self.active_run=None
+        self.batch_process=None
+        self.catalog_snapshot={}
+        self.member_inventory={}
+        self.last_auth=None
+        self.last_lists=None
+        self.last_job_poll=0
+        self.confirmations={}
+        self.last_progress=0
+        self.last_validation=0
+
+    def info(self,message,*unused):
+        self.emit("activity.append",{"message":ui_safe_text(message)})
+
+    def call_from_thread(self,callback,*args):
+        # Shared worker orchestration requires a callback, not a Textual widget.
+        return callback(*args)
+
+    def auth(self):
+        from oic_all_dim import auth_status,jwt_exp,credential_values
+        cookie,token=credential_values()
+        status=auth_status()
+        jwt=jwt_info(token)
+        payload=decode_jwt_payload(token) if token else {}
+        valid_cookie=status.get("cookie_status")=="VALID" and status.get("expires")==jwt_exp(token)
+        return dict(jwt=dict(status=jwt["status"],issued=jwt["issued"],expires=jwt["expires"],
+            lifetime=jwt["lifetime"],expires_at=jwt["exp"] or None,issued_at=payload.get("iat"),
+            refresh_count=status.get("refresh_count",0),last_refresh_at=status.get("last_refresh")),
+            cookie=dict(status="VALID" if valid_cookie else "MISSING" if not cookie else
+                status.get("cookie_status","NOT CHECKED") if status.get("cookie_status")!="VALID" else "NOT CHECKED",
+                configured=bool(cookie),last_check_at=status.get("last_check"),expiry_type="SERVER_CONTROLLED"),
+            auth=dict(state=status.get("state","IDLE"),relogin_count=status.get("relogin_count",0),
+                attempts=status.get("relogin_attempts",0),failures=status.get("relogin_failures",0),
+                last_login_at=status.get("last_login"),next_retry_at=status.get("next_retry_at"),
+                last_failure=ui_safe_text(status.get("last_failure_reason",""))),
+            credentials_revision=ui_revision(ENV_PATH),output_dir=read_env().get("OIC_OUTPUT_DIR","output"))
+
+    def reload_catalogs(self):
+        from oic_all_dim_prepare import load_all_catalogs,inventory_summary
+        import sqlite3
+        self.catalog_snapshot=load_all_catalogs()
+        path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+        try:
+            if path.is_file():
+                with sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2) as conn:
+                    conn.row_factory=sqlite3.Row
+                    conn.execute("BEGIN")
+                    inv=inventory_summary(conn,self.catalog_snapshot)
+                conn.close()
+            else:
+                inv=inventory_summary(None,self.catalog_snapshot)
+            self.member_inventory=inv
+        except Exception:
+            self.member_inventory={**self.member_inventory,"error":"Inventory summary unavailable; retry"}
+        return self.overview()
+
+    def overview(self):
+        rows=[]
+        for key,(profile,catalog,fields) in self.catalog_snapshot.items():
+            code,kind=key.split("/")
+            inventory=self.member_inventory.get("cubes",{}).get(key,{})
+            states=list(inventory.get("hierarchies",{}).values())
+            expected=[v.get("expected") for v in states]
+            total=inventory.get("total")
+            complete=sum(v["status"] in ("COMPLETE","EMPTY") for v in states)
+            rows.append(dict(key=key,category=code,category_label=QUERY_PROFILES[code]["name"],
+                year_type=kind,year_label=YEAR_LABELS[kind],availability=profile["availability"],
+                catalog_ready=bool(catalog.get("web_scope_ready")),
+                fields=catalog_verification_summary(catalog) if catalog.get("web_scope_ready") else None,
+                inventory=dict(hierarchies_total=total,hierarchies_complete=complete if total is not None else None,
+                    hierarchies_counted=sum(v is not None for v in expected),
+                    hierarchies_partial=sum(v["status"]=="PARTIAL" for v in states),
+                    hierarchies_failed=sum(v["status"]=="FAILED" for v in states),
+                    members_saved=sum(v["saved"] for v in states) if total is not None else None,
+                    members_expected=sum(expected) if expected and len(expected)==total and all(v is not None for v in expected) else None,
+                    source_preparation=inventory.get("source_preparation"),unresolved_views=inventory.get("unresolved_views"),
+                    unresolved_measures=inventory.get("unresolved_measures"))))
+        return dict(cubes=rows,inventory_error=self.member_inventory.get("error"))
+
+    def lists(self):
+        q,_=read_applied_queries(self.query_path)
+        j=read_applied_jobs(self.job_path)
+        states=job_statuses(j["jobs"]) if self.mode=="main" else {}
+        return dict(queries=[dict(id=x["query_id"],config=x["query"]) for x in q["queries"]],
+            jobs=[dict(x,id=x["job_id"],live_status=states.get(x["job_id"],x["status"])) for x in j["jobs"]],
+            query_revision=ui_revision(self.query_path),job_revision=ui_revision(self.job_path))
+
+    def operation(self):
+        return dict(id=self.operation_id,kind=self.operation_kind,progress=self.progress,
+                    busy=bool(self.operation_id),last_result=self.result,
+                    can_force_stop=bool(self.active_run))
+
+    def snapshot(self):
+        return dict(auth=self.auth(),overview=self.overview(),**self.lists(),operation=self.operation())
+
+    def assert_idle(self):
+        if self.operation_id:
+            raise UIError("BUSY","An operation is active")
+        self.assert_no_external_batch()
+
+    def assert_no_external_batch(self):
+        import psutil
+        root=resolve_output_path(read_env().get("OIC_OUTPUT_DIR","output")).resolve()/"Runs"
+        for path in root.glob("*/batch_manifest.json"):
+            try:
+                m=json.loads(path.read_text(encoding="utf-8"))
+                if m.get("status") in ("RUNNING","STARTING","STOPPING") and m.get("pid") and psutil.pid_exists(int(m["pid"])):
+                    raise UIError("BUSY","An existing custom query batch is active")
+            except (OSError,ValueError,TypeError) as exc:
+                if isinstance(exc,UIError):
+                    raise
+
+    def start_operation(self,kind,target,*args):
+        with self.lock:
+            self.assert_idle()
+            self.operation_id=uuid.uuid4().hex
+            oid=self.operation_id
+            self.operation_kind=kind
+            self.stop_event.clear()
+            self.progress={"state":"STARTING"}
+            self.result=None
+            self.active_job_id=None
+            self.emit("operation.started",self.operation())
+            def run():
+                try:
+                    value=target(*args)
+                    if self.result is None:
+                        self.result={"state":"STOPPED" if self.stop_event.is_set() else "COMPLETED","result":value}
+                except Exception as exc:
+                    self.result={"state":"STOPPED" if self.stop_event.is_set() else "FAILED","error":ui_safe_text(exc)}
+                finally:
+                    with self.lock:
+                        self.operation_id=None
+                        self.operation_kind="NONE"
+                        self.active_job_id=None
+                        self.emit("operation.finished",self.operation())
+                    try:
+                        self.emit("catalog.updated",self.reload_catalogs())
+                        self.emit("job.list_changed",self.lists())
+                    except Exception as exc:
+                        self.info(exc)
+            self.operation_thread=threading.Thread(target=run,name="oic-"+kind,daemon=False)
+            self.operation_thread.start()
+            return {"operation_id":oid,"kind":kind,"phase":"STARTING"}
+
+    def report(self,**data):
+        self.progress=data
+        now=time.monotonic()
+        if now-self.last_progress>=.25:
+            self.last_progress=now
+            self.emit("operation.progress",self.operation())
+
+    def job_operation_started(self,jid,state):
+        self.active_job_id=jid
+        self.report(state=state,job_id=jid)
+
+    def all_collection_progress(self,snapshot):
+        if not snapshot:
+            return
+        run,t=snapshot["run"],snapshot["totals"]
+        elapsed=max(0,time.time()-run["created_at"])
+        speed=t.get("run_cells",0)/elapsed if elapsed else 0
+        state="STOPPING" if self.stop_event.is_set() or run["stop"] else run["state"]
+        export=t.get("excel_export",{})
+        if export.get("status")=="EXPORTING":
+            state="EXPORTING"
+        self.report(state=state,job_id=self.active_job_id,cells_covered=t["covered"],cells_planned=t["planned"],
+            jobs_done=t["jobs_done"],jobs_total=t["jobs"],failed=t["failed"],splits=t["splits"],
+            requests_running=t["running"],workers=run["workers"],speed=speed,
+            eta=max(0,t["planned"]-t["covered"])/speed if speed and state=="RUNNING" else None,export=export)
+
+    def all_collection_finished(self,outcomes,total,error):
+        states=[v[1] for v in outcomes]
+        state="STOPPING" if "STOPPING" in states else "FAILED" if error else "STOPPED" if self.stop_event.is_set() else "COMPLETED" if len(states)==total and all(v=="COMPLETED" for v in states) else "PARTIAL"
+        self.result=dict(state=state,outcomes=outcomes,total=total,error=ui_safe_text(error) if error else None)
+
+    def prepare_progress(self,event,data):
+        # Never forward auth_credentials or raw engine payloads.
+        if event=="preparation_created":
+            self.emit("preparation.created",{"job_id":data.get("job_id"),"preparation_id":data.get("preparation_id")})
+        safe={k:v for k,v in data.items() if k in ("phase","cube","status","current","total","done","count","job_id") and isinstance(v,(str,int,float,bool))}
+        self.report(state=event,job_id=self.active_job_id,**{k:v for k,v in safe.items() if k not in ("job_id",)})
+    
+    def poll_jobs(self,*unused):
+        self.emit("job.list_changed",self.lists())
+
+    def pending_jobs_finished(self,completed,errors,stopped,total):
+        self.result=dict(state="STOPPED" if stopped else "PARTIAL" if errors else "COMPLETED",
+                         completed=completed,total=total,errors=[ui_safe_text(e) for e in errors])
+
+    def prepare_finished(self,result,error,failed=False):
+        self.result=dict(state="STOPPED" if self.stop_event.is_set() else "FAILED" if failed or result else "COMPLETED",error=ui_safe_text(error) if error else None)
+
+    def catalog_export_progress(self,message):
+        self.report(state="EXPORTING",message=ui_safe_text(message))
+
+    def export_catalog_finished(self,result,error):
+        self.result=dict(state="STOPPED" if self.stop_event.is_set() else "FAILED" if error else "COMPLETED",result=result,error=ui_safe_text(error) if error else None)
+
+    def catalog_phase(self,phase,key):
+        self.report(state=phase,cube=key)
+
+    def catalog_field_progress(self,key,n,total):
+        self.report(state="VERIFYING",cube=key,current=n,total=total)
+
+    def catalog_discovery_event(self,code,kind,catalog,error):
+        self.info(f"{code}/{kind} | "+(ui_safe_text(error) if error else "Catalog updated"))
+
+    def collection_auth_updated(self,*unused):
+        self.emit("auth.updated",self.auth())
+
+    def catalog_refresh_finished(self,snapshot,mode,errors):
+        if snapshot is not None:
+            self.catalog_snapshot=snapshot
+        self.result=dict(state="STOPPED" if self.stop_event.is_set() else "PARTIAL" if errors else "COMPLETED",errors=[ui_safe_text(e) for e in errors])
+
+    def catalog_workflow(self,mode,cube=None):
+        from oic_all_dim import supervisor_lock,ensure_shared_auth,recover_session,needs_auth_recovery
+        if cube is None:
+            with supervisor_lock():
+                _shared_catalog_workflow_worker(self,mode,"","")
+            if mode=="all" and self.result and self.result["state"]=="COMPLETED":
+                _shared_prepare_dimensions_worker(self,self.catalog_snapshot,"","","members")
+            return
+        code,kind=cube.split("/")
+        with supervisor_lock():
+            cookie,token=ensure_shared_auth(code,self.stop_event.is_set)
+            while not self.stop_event.is_set():
+                try:
+                    if mode=="catalog":
+                        discover_fields(code,token,cookie,cube_type=kind)
+                    else:
+                        from oic_verify_fields import OICClient,verify_saved_catalog
+                        client=OICClient(cookie,token)
+                        client.shared_auth=True
+                        client.auth_stop=self.stop_event.is_set
+                        try:
+                            verify_saved_catalog(client,code,kind,load_web_catalog(code,kind),stop=self.stop_event.is_set)
+                        finally:
+                            client.close()
+                    break
+                except Exception as exc:
+                    if not needs_auth_recovery(exc,token):
+                        raise
+                    cookie,token=recover_session(self.stop_event.is_set)
+        self.emit("catalog.fields_changed",{"cube":cube})
+
+    def verify_one(self,cube,fid):
+        from oic_all_dim import supervisor_lock,ensure_shared_auth,needs_auth_recovery,recover_session
+        code,kind=cube.split("/")
+        with supervisor_lock():
+            cookie,token=ensure_shared_auth(code,self.stop_event.is_set)
+            while not self.stop_event.is_set():
+                try:
+                    verify_field(code,kind,fid,token,cookie)
+                    break
+                except Exception as exc:
+                    if not needs_auth_recovery(exc,token):
+                        raise
+                    cookie,token=recover_session(self.stop_event.is_set)
+        self.emit("catalog.fields_changed",{"cube":cube})
+
+    def fields(self,cube,cursor=0,limit=500):
+        code,kind=cube.split("/")
+        catalog=load_catalog(code,kind)
+        all_fields=catalog["fields"]
+        mapped={(f["type"],str(f.get("mdx","")).casefold()) for f in all_fields if f.get("source")=="GETSTRUCTURE" and f.get("status") in ("MAPPED","VERIFIED") and f.get("mdx")}
+        rows=[]
+        for f in sorted(all_fields,key=lambda x:x.get("source")=="XMLA_DISCOVER"):
+            key=(f["type"],str(f.get("mdx","")).casefold())
+            if f.get("source")=="XMLA_DISCOVER" and f.get("mdx"):
+                if key in mapped:
+                    continue
+                mapped.add(key)
+            rows.append(dict(id=f["id"],caption=f.get("caption") or f.get("display") or f["id"],
+                type=f["type"],group=f.get("group_dimension") or f.get("dimension") or f["type"],
+                folder=f.get("dimension") or "",status=f.get("status","UNKNOWN"),source=f.get("source"),
+                mapping_key=str(f.get("mdx") or "").casefold(),mdx=f.get("mdx"),mapping_reason=f.get("mapping_reason"),
+                selectable=bool(f.get("mdx") and f.get("status") in ("MAPPED","VERIFIED"))))
+        cursor=int(cursor or 0)
+        limit=min(500,max(1,int(limit)))
+        return dict(cube=cube,catalog_revision=ui_digest(catalog),summary=catalog_verification_summary(catalog),
+            availability=cube_status(code,kind)["status"],fields=rows[cursor:cursor+limit],
+            next_cursor=cursor+limit if cursor+limit<len(rows) else None,year_hierarchy=cube_profile(code,kind).get("year"))
+
+    def query_initial(self):
+        doc,_=read_applied_queries(self.query_path)
+        draft=dict(category=self.args.category,year_type="FY",rows=[],columns=[],measures=[],workers=4,x_chunk=1,y_chunk=20)
+        if doc["queries"]:
+            old=doc["queries"][-1]["query"]
+            ids=old.get("selection_ids",{})
+            draft.update(category=old["code"],year_type=old.get("cube_type","FY"),rows=ids.get("x",[]),
+                columns=ids.get("y",[]),measures=ids.get("measures",[]),workers=old["workers"],x_chunk=old["x_chunk"],y_chunk=old["y_chunk"])
+        return dict(draft=draft,revision=ui_revision(self.query_path),cubes=self.overview()["cubes"])
+
+    def check_revision(self,path,revision):
+        if ui_revision(path)!=revision:
+            raise UIError("STALE_REVISION","Saved list changed; reload before applying")
+
+    def confirm(self,key,identity,token,message,details):
+        if token and self.confirmations.pop(token,None)==(key,identity):
+            return
+        nonce=uuid.uuid4().hex
+        self.confirmations.clear()
+        self.confirmations[nonce]=(key,identity)
+        raise UIError(key,message,{**details,"confirmation":nonce})
+
+    def apply_query(self,p):
+        from oic_parallel_collector import build_selected_task_plan
+        from oic_all_dim import supervisor_lock
+        config=ui_query_config(p["draft"])
+        fingerprint=applied_query_identity(config)
+        self.assert_idle()
+        with supervisor_lock(),applied_list_write_lock(self.query_path):
+            self.assert_no_external_batch()
+            self.check_revision(self.query_path,p["revision"])
+            doc,legacy=read_applied_queries(self.query_path)
+            duplicate=next((q for q in doc["queries"] if applied_query_identity(q["query"])==fingerprint),None)
+            if duplicate:
+                self.confirm("DUPLICATE_QUERY",ui_digest([p["revision"],config]),p.get("confirmation"),
+                    "คำขอซ้ำ "+duplicate["query_id"],{"id":duplicate["query_id"]})
+            seq=int(doc["next_query_sequence"])
+            existing={q["query_id"] for q in doc["queries"]}
+            while f"Q{seq:03d}" in existing:
+                seq+=1
+            qid=f"Q{seq:03d}"
+            config["query_id"]=qid
+            plan=build_selected_task_plan(config)
+            doc["queries"].append(dict(query_id=qid,query=config,task_plan=plan,applied_at=datetime.now(timezone.utc).isoformat()))
+            doc["next_query_sequence"]=seq+1
+            save_applied_queries(self.query_path,doc,backup_legacy=legacy)
+        return dict(query_id=qid,revision=ui_revision(self.query_path),worker_allocations=len(plan["assignments"]))
+
+    def job_initial(self):
+        from oic_all_dim_prepare import plan_settings
+        doc=read_applied_jobs(self.job_path)
+        original=next((j for j in doc["jobs"] if j["job_id"]==self.args.edit_job),None)
+        if self.args.edit_job and not original:
+            raise UIError("STALE_REVISION","Job no longer exists")
+        available=[k for k,(p,_,_) in self.catalog_snapshot.items() if p["availability"]=="AVAILABLE"]
+        defaults=dict(plan_settings(),scope=available)
+        config=dict(original["config"]) if original else defaults
+        if not config.get("scope"):
+            config["scope"]=available
+        plans=[] if original else [dict(preparation_id=pid,config=cfg,job_id=jid) for pid,cfg,jid in legacy_plan_candidates(self.catalog_snapshot,doc["jobs"])]
+        return dict(defaults=defaults,initial_config=config,original_job=original,scope_locked=bool(original and original["status"]=="READY" and original.get("preparation_id")),
+                    revision=ui_revision(self.job_path),available_cubes=self.overview()["cubes"],adoptable_plans=plans)
+
+    def apply_job(self,p):
+        from oic_all_dim import supervisor_lock
+        config=ui_job_config(p["config"],self.catalog_snapshot)
+        self.assert_idle()
+        with supervisor_lock(),applied_list_write_lock(self.job_path):
+            self.assert_no_external_batch()
+            self.check_revision(self.job_path,p["revision"])
+            doc=read_applied_jobs(self.job_path)
+            jid=p.get("edit_id")
+            old=next((j for j in doc["jobs"] if j["job_id"]==jid),None)
+            if jid and not old:
+                raise UIError("STALE_REVISION","Job no longer exists")
+            available=[k for k,(v,_,_) in self.catalog_snapshot.items() if v["availability"]=="AVAILABLE"]
+            if old and old["status"]=="READY" and old.get("preparation_id") and set(old["config"].get("scope") or available)!=set(config["scope"]):
+                raise UIError("SCOPE_CHANGED","Prepared scope cannot change")
+            if any(j["job_id"]!=jid and job_config_identity(j["config"])==job_config_identity(config) for j in doc["jobs"]):
+                raise UIError("DUPLICATE_JOB","Duplicate job configuration")
+            overlap=[j["job_id"] for j in doc["jobs"] if j["job_id"]!=jid and set(j["config"].get("scope") or available)&set(config["scope"])]
+            if overlap and (not old or old["config"]!=config):
+                self.confirm("SCOPE_OVERLAP",ui_digest([p["revision"],jid,config]),p.get("confirmation"),
+                    "ขอบเขตซ้ำ "+", ".join(overlap)+" อาจเก็บข้อมูลซ้ำ",{"jobs":overlap})
+            now=datetime.now(timezone.utc).isoformat()
+            if old:
+                if old["config"]!=config or job_has_failed(old.get("preparation_id")):
+                    old.update(config=config,status="PENDING",updated_at=now,error=None)
+                    save_applied_jobs(self.job_path,doc)
+            else:
+                jid=next_job_id(doc)
+                doc["jobs"].append(dict(job_id=jid,config=config,status="PENDING",preparation_id=None,created_at=now,updated_at=now,error=None))
+                save_applied_jobs(self.job_path,doc)
+        return dict(job_id=jid,revision=ui_revision(self.job_path))
+
+    def adopt(self,p):
+        from oic_all_dim import supervisor_lock
+        self.assert_idle()
+        with supervisor_lock(),applied_list_write_lock(self.job_path):
+            self.assert_no_external_batch()
+            self.check_revision(self.job_path,p["revision"])
+            doc=read_applied_jobs(self.job_path)
+            candidates={pid:(cfg,jid) for pid,cfg,jid in legacy_plan_candidates(self.catalog_snapshot,doc["jobs"])}
+            pid=p["preparation_id"]
+            if pid not in candidates:
+                raise UIError("STALE_REVISION","Saved plan is no longer available")
+            jid=adopt_job_reference(doc,pid,*candidates[pid])
+            save_applied_jobs(self.job_path,doc)
+        return dict(job_id=jid,revision=ui_revision(self.job_path))
+
+    def manage(self,p,job):
+        from oic_all_dim import supervisor_lock
+        self.assert_idle()
+        path=self.job_path if job else self.query_path
+        with supervisor_lock(),applied_list_write_lock(path):
+            self.assert_no_external_batch()
+            self.check_revision(path,p["revision"])
+            doc,legacy=(read_applied_jobs(path),False) if job else read_applied_queries(path)
+            entries=doc["jobs" if job else "queries"]
+            key="job_id" if job else "query_id"
+            idx=next(i for i,v in enumerate(entries) if v[key]==p["id"])
+            action=p["action"]
+            if action=="remove":
+                entries.pop(idx)
+            elif action in ("up","down"):
+                group=[i for i,v in enumerate(entries) if not job or v["status"]==entries[idx]["status"]]
+                offset=group.index(idx)+(-1 if action=="up" else 1)
+                if 0<=offset<len(group):
+                    other=group[offset]
+                    entries[idx],entries[other]=entries[other],entries[idx]
+            else:
+                raise UIError("INVALID_PAYLOAD","Unknown list action")
+            if job:
+                save_applied_jobs(path,doc)
+            else:
+                save_applied_queries(path,doc,backup_legacy=legacy)
+        return self.lists()
+
+    def batch(self,qid=None):
+        from oic_all_dim import supervisor_lock
+        from oic_parallel_collector import write_json
+        with supervisor_lock():
+            self.assert_no_external_batch()
+            root=resolve_output_path(read_env().get("OIC_OUTPUT_DIR","output")).resolve()
+            if qid:
+                path=None
+                for candidate in sorted((root/"Runs").glob("*"),reverse=True):
+                    try:
+                        cfg=json.loads((candidate/"batch_config.json").read_text(encoding="utf-8"))
+                    except (OSError,ValueError):
+                        continue
+                    if any(q.get("query_id")==qid for q in cfg.get("queries",[])):
+                        path=candidate
+                        break
+                if path is None:
+                    raise UIError("INVALID_CONFIG","No saved batch for this query")
+                manifest=path/"batch_manifest.json"
+                if manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("status")=="COMPLETED":
+                    raise UIError("INVALID_CONFIG","Saved batch already completed")
+                for flag in ("stop.flag","force_stop.flag"):
+                    (path/flag).unlink(missing_ok=True)
+            else:
+                doc,_=read_applied_queries(self.query_path)
+                if not doc["queries"]:
+                    raise UIError("INVALID_CONFIG","No applied queries")
+                run_id=datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid.uuid4().hex[:6]
+                path=root/"Runs"/run_id
+                path.mkdir(parents=True,exist_ok=False)
+                entries=[]
+                for item in doc["queries"]:
+                    config=dict(validate_query(item["query"]))
+                    plan=dict(item["task_plan"])
+                    if plan.get("query_hash")!=query_hash(config):
+                        raise ValueError("Query changed after APPLY")
+                    config.update(run_id=run_id,created_at=datetime.now(timezone.utc).isoformat(),output_root=str(root))
+                    qdir=path/item["query_id"]
+                    qdir.mkdir()
+                    write_json(qdir/"query_config.json",config)
+                    write_json(qdir/"task_plan.json",plan)
+                    entries.append(dict(query_id=item["query_id"],code=config["code"],cube_type=config.get("cube_type","FY"),cube=config["cube"],workers=config["workers"],status="PENDING"))
+                write_json(path/"batch_config.json",dict(run_id=run_id,output_root=str(root),created_at=datetime.now(timezone.utc).isoformat(),queries=entries))
+            if self.stop_event.is_set():
+                return
+            with (path/"batch.log").open("a",encoding="utf-8") as handle:
+                self.batch_process=subprocess.Popen([sys.executable,str(BASE_DIR/"oic_parallel_collector.py"),"--batch-run",str(path)],cwd=BASE_DIR,
+                    stdin=subprocess.DEVNULL,stdout=handle,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            self.active_run=path
+            manifest={}
+            try:
+                while self.batch_process.poll() is None:
+                    if self.stop_event.is_set():
+                        (path/"stop.flag").touch()
+                    try:
+                        manifest=json.loads((path/"batch_manifest.json").read_text(encoding="utf-8"))
+                    except (OSError,ValueError):
+                        pass
+                    items=manifest.get("queries",[])
+                    self.report(state=manifest.get("status","STARTING"),message=path.name,queries=items,
+                                current=sum(q.get("status")=="COMPLETED" for q in items),total=len(items))
+                    time.sleep(.5)
+                try:
+                    manifest=json.loads((path/"batch_manifest.json").read_text(encoding="utf-8"))
+                except (OSError,ValueError):
+                    manifest={}
+                state=manifest.get("status","FAILED")
+                self.result=dict(state=state if state in ("COMPLETED","PARTIAL","FAILED","STOPPED") else "FAILED",path=str(path))
+            finally:
+                self.active_run=None
+                self.batch_process=None
+
+    def stop(self,oid):
+        if oid!=self.operation_id or not oid:
+            raise UIError("STALE_REVISION","Operation changed")
+        self.stop_event.set()
+        if self.active_run:
+            (self.active_run/"stop.flag").touch()
+        return {"accepted":True}
+
+    def save_credentials(self,p):
+        from oic_all_dim import supervisor_lock,authentication_lock
+        self.assert_idle()
+        with supervisor_lock(),authentication_lock():
+            self.assert_no_external_batch()
+            self.check_revision(ENV_PATH,p["revision"])
+            changes=p["changes"]
+            updates={}
+            for k,key,fn in (("token","OIC_BEARER_TOKEN",normalize_token),("cookie","OIC_COOKIE",normalize_cookie),("output_dir","OIC_OUTPUT_DIR",str)):
+                if k in changes:
+                    updates[key]=fn(changes[k])
+            if updates:
+                update_env(updates)
+        return self.auth()
+
+    def open_designer(self,p):
+        from oic_parallel_collector import launch_terminal_window
+        self.assert_idle()
+        mode=p["mode"]
+        if mode not in ("query","job"):
+            raise UIError("INVALID_PAYLOAD","Invalid designer mode")
+        cmd=[sys.executable,str(Path(__file__).resolve()),"--designer" if mode=="query" else "--job-designer",
+             "--selection-file",str(self.query_path),"--jobs-file",str(self.job_path)]
+        if mode=="job" and p.get("job_id"):
+            cmd+=["--edit-job",p["job_id"]]
+        launch_terminal_window([cmd],title="OIC | "+mode.title()+" Designer",cwd=BASE_DIR,
+            tab_titles=["OIC | "+mode.title()+" Designer"],keep_open=False,maximized=True)
+        return {}
+
+    def validate_auth(self,force=False):
+        from oic_all_dim import ensure_shared_auth,run_auto_auth,supervisor_lock
+        with supervisor_lock():
+            if force:
+                run_auto_auth(self.stop_event.is_set,force=True)
+            else:
+                ensure_shared_auth("AH",self.stop_event.is_set,validate=True)
+        self.emit("auth.updated",self.auth())
+
+    def dispatch(self,name,p):
+        from oic_all_dim import AUTH_RETRY_PATH,auth_status
+        if self.mode!="main" and name in ("job.prepare","job.run","query.run","collection.resume","catalog.export","inventory.refresh","catalog.refresh_all","auth.save","auth.auto","auth.validate"):
+            raise UIError("INVALID_COMMAND","Use the main window for this operation")
+        if name in ("system.initialize","system.snapshot"):
+            return self.snapshot()
+        if name in ("auth.get_status","auth.reload"):
+            return self.auth()
+        if name=="auth.save":
+            return self.save_credentials(p)
+        if name=="auth.auto":
+            if self.operation_id and self.operation_kind not in ("JOB_PLAN","CATALOG_EXPORT") and auth_status().get("state") in ("WAITING_AUTH","AUTH_RETRY_WAIT") and not self.stop_event.is_set():
+                AUTH_RETRY_PATH.touch()
+                return {"accepted":True}
+            return self.start_operation("AUTH",self.validate_auth,True)
+        if name=="auth.validate":
+            return self.start_operation("AUTH",self.validate_auth)
+        if name in ("catalog.overview","inventory.summary"):
+            return self.reload_catalogs()
+        if name=="catalog.fields":
+            return self.fields(p["cube"],p.get("cursor"),p.get("limit",500))
+        if name in ("catalog.refresh","catalog.verify","catalog.refresh_all"):
+            return self.start_operation("CATALOG",self.catalog_workflow,{"catalog.refresh":"catalog","catalog.verify":"verify","catalog.refresh_all":"all"}[name],p.get("cube"))
+        if name=="catalog.verify_field":
+            return self.start_operation("CATALOG_VERIFY",self.verify_one,p["cube"],p["field_id"])
+        if name=="inventory.refresh":
+            return self.start_operation("MEMBER_REFRESH",_shared_prepare_dimensions_worker,self,self.catalog_snapshot,"","","members")
+        if name=="catalog.export":
+            return self.start_operation("CATALOG_EXPORT",_shared_export_catalog_worker,self,self.catalog_snapshot)
+        if name=="query.initialize":
+            return self.query_initial()
+        if name=="query.preview":
+            q=ui_query_config(p["draft"])
+            return {"mdx":selected_mdx(q),"row_count":len(q["x"]),"column_count":len(q["y"]),"measure_count":len(q["measures"])}
+        if name=="query.apply":
+            return self.apply_query(p)
+        if name=="query.manage":
+            return self.manage(p,False)
+        if name=="job.initialize":
+            return self.job_initial()
+        if name=="job.validate":
+            return ui_job_config(p["config"],self.catalog_snapshot)
+        if name=="job.apply":
+            return self.apply_job(p)
+        if name=="job.adopt":
+            return self.adopt(p)
+        if name=="job.manage":
+            return self.manage(p,True)
+        if name in ("job.prepare","job.run","collection.resume"):
+            iid=p.get("item_id")
+            if name=="collection.resume" and isinstance(iid,str) and iid.startswith("Q"):
+                return self.start_operation("QUERY_COLLECTION",self.batch,iid)
+            status="PENDING" if name=="job.prepare" else "READY"
+            jobs=[j for j in read_applied_jobs(self.job_path)["jobs"] if j["status"]==status and (name!="collection.resume" or j["job_id"]==iid)]
+            if not jobs:
+                raise UIError("JOB_PLAN_REQUIRED","No eligible jobs")
+            return self.start_operation("JOB_PLAN" if status=="PENDING" else "JOB_COLLECTION",
+                _shared_prepare_pending_jobs_worker if status=="PENDING" else _shared_all_collection_worker,self,jobs,self.catalog_snapshot)
+        if name=="query.run":
+            return self.start_operation("QUERY_COLLECTION",self.batch)
+        if name=="operation.stop":
+            return self.stop(p["operation_id"])
+        if name=="operation.force_stop":
+            if p.get("operation_id")!=self.operation_id or not self.active_run:
+                raise UIError("INVALID_COMMAND","Force stop is only for the active custom query batch")
+            self.confirm("CONFIRM_FORCE_STOP",self.operation_id,p.get("confirmation"),"หยุดคำขอทันที?",{})
+            self.stop_event.set()
+            (self.active_run/"force_stop.flag").touch()
+            return {"accepted":True}
+        if name=="system.open_designer":
+            return self.open_designer(p)
+        if name=="system.open_output":
+            target=resolve_output_path(read_env().get("OIC_OUTPUT_DIR","output")).resolve() if p.get("target")=="query" else BASE_DIR/"output"
+            target.mkdir(parents=True,exist_ok=True)
+            if os.name=="nt":
+                os.startfile(str(target))
+            else:
+                subprocess.Popen(["xdg-open",str(target)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            return {}
+        if name=="system.shutdown":
+            self.shutdown_event.set()
+            self.stop_event.set()
+            return {"accepted":True}
+        raise UIError("INVALID_COMMAND","Unknown command")
+
+    def poll(self):
+        while not self.shutdown_event.wait(1):
+            try:
+                auth=self.auth()
+                if auth!=self.last_auth:
+                    self.last_auth=auth
+                    self.emit("auth.updated",auth)
+                if self.mode=="main" and time.monotonic()-self.last_job_poll>=4:
+                    self.last_job_poll=time.monotonic()
+                    lists=self.lists()
+                    if lists!=self.last_lists:
+                        self.last_lists=lists
+                        self.emit("job.list_changed",lists)
+                if self.mode=="main" and not self.operation_id and time.monotonic()-self.last_validation>=SESSION_RECHECK_SECONDS:
+                    self.last_validation=time.monotonic()
+                    try:
+                        self.start_operation("AUTH",self.validate_auth)
+                    except (RuntimeError,ValueError):
+                        pass
+            except Exception as exc:
+                self.info(exc)
+
+    def shutdown(self):
+        self.shutdown_event.set()
+        self.stop_event.set()
+        if self.active_run:
+            (self.active_run/"stop.flag").touch()
+        thread=self.operation_thread
+        if thread:
+            thread.join()
+
+
+def run_ui_backend(args):
+    # Duplicate the pipe before redirecting ordinary engine output. Native and
+    # inherited subprocess stdout must never corrupt the protocol.
+    import contextlib
+    protocol=os.fdopen(os.dup(sys.stdout.fileno()),"w",encoding="utf-8",buffering=1)
+    null=os.open(os.devnull,os.O_WRONLY)
+    os.dup2(null,sys.stdout.fileno())
+    os.dup2(null,sys.stderr.fileno())
+    os.close(null)
+    write_lock=threading.Lock()
+    sequence=0
+    def write(message):
+        line=json.dumps(message,ensure_ascii=False,allow_nan=False,default=str)
+        if len(line.encode("utf-8"))>UI_MESSAGE_MAX_BYTES:
+            raise UIError("INVALID_PAYLOAD","Response exceeds maximum size")
+        protocol.write(line+"\n")
+        protocol.flush()
+    def emit(name,payload):
+        nonlocal sequence
+        with write_lock:
+            sequence+=1
+            write(dict(version=1,type="event",name=name,payload=payload,sequence=sequence,timestamp=time.time()))
+    backend=OICBackend(args,emit)
+    lock_path=BASE_DIR/"output"/("opentui-main.instance" if backend.mode=="main" else "opentui-"+backend.mode+".instance")
+    try:
+        with applied_list_write_lock(lock_path):
+            backend.reload_catalogs()
+            emit("system.ready",{"mode":backend.mode})
+            poller=threading.Thread(target=backend.poll,daemon=True)
+            poller.start()
+            while not backend.shutdown_event.is_set():
+                raw=sys.stdin.buffer.readline(UI_COMMAND_MAX_BYTES+1)
+                if not raw:
+                    break
+                if len(raw)>UI_COMMAND_MAX_BYTES:
+                    raise UIError("INVALID_PAYLOAD","Command too large")
+                command=json.loads(raw.decode("utf-8"))
+                cid=command.get("id")
+                name=command.get("name")
+                try:
+                    if command.get("version")!=1 or command.get("type")!="command" or not isinstance(command.get("payload"),dict):
+                        raise UIError("INVALID_PAYLOAD","Invalid protocol envelope")
+                    result=backend.dispatch(name,command["payload"])
+                    payload=dict(ok=True,result=result,error=None)
+                except Exception as exc:
+                    payload=dict(ok=False,result=None,error=dict(code=getattr(exc,"code","INVALID_CONFIG" if isinstance(exc,ValueError) else "INTERNAL_ERROR"),
+                        message=ui_safe_text(exc),details=getattr(exc,"details",None)))
+                with write_lock:
+                    write(dict(version=1,type="response",id=cid,name=name,payload=payload,timestamp=time.time()))
+            backend.shutdown()
+            poller.join(timeout=3)
+        return 0
+    except (BrokenPipeError,KeyboardInterrupt):
+        backend.shutdown()
+        return 130
+    except Exception as exc:
+        try:
+            emit("system.error",{"message":ui_safe_text(exc)})
+        except Exception:
+            pass
+        backend.shutdown()
+        return 1
+    finally:
+        protocol.close()
+
+
+def launch_opentui(args):
+    bun=shutil.which("bun") or shutil.which("bun.exe")
+    if not bun:
+        raise RuntimeError("Bun is required: winget install Oven-sh.Bun; reopen the terminal")
+    if not UI_ENTRY_PATH.is_file() or not (BASE_DIR/"node_modules"/"@opentui"/"react"/"package.json").is_file():
+        raise RuntimeError("OpenTUI dependencies missing. Run bun install in the project directory.")
+    command=[bun,"run",str(UI_ENTRY_PATH),"--python",sys.executable,"--project-root",str(BASE_DIR),
+             "--mode","job" if args.job_designer else "query" if args.designer else "main",
+             "--selection-file",str((BASE_DIR/args.selection_file).resolve()),"--jobs-file",str(Path(args.jobs_file).resolve()),
+             "--category",args.category]
+    if args.edit_job:
+        command+=["--edit-job",args.edit_job]
+    process=subprocess.Popen(command,cwd=BASE_DIR)
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        # Foreground renderer handles Ctrl+C and requests backend shutdown.
+        return process.wait()
+
+
+
 def launch_terminal_ui(args, return_app: bool = False):
     try:
         from rich.markup import escape as rich_escape
@@ -2739,7 +3813,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         .auth_heading, .section_title { height: 1; color: #c9b996; text-style: bold; }
         .auth_content { height: auto; color: #d5e1e6; }
         #auto_auth { width: 1fr; }
-        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1;
+        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1 1;
                           border: solid #304352; background: #16232e; }
         #auth_details { height: auto; color: #aebdc6; }
         #credentials { height: 5; }
@@ -2758,7 +3832,7 @@ def launch_terminal_ui(args, return_app: bool = False):
         #categories, #catalog_panel, #summary { display: none; }
         .actions { height: 3; }
         .actions Button { width: 1fr; margin-right: 1; }
-        .section { height: auto; margin-top: 1; padding: 0 1 1;
+        .section { height: auto; margin-top: 1; padding: 0 1 1 1;
                    border: solid #304352; background: #101a22; }
         #catalog_status, #member_status { height: auto; color: #aebdc6; }
         #cube_matrix { height: auto; color: #dce5e9; }
@@ -3952,53 +5026,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         @work(thread=True,group="all-collection",exclusive=True)
         def all_collection_worker(self,jobs,catalogs):
-            outcomes=[]
-            error=None
-            jid=None
-            try:
-                from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_extraction
-                from oic_all_dim_prepare import normalize_settings
-                with supervisor_lock():
-                    db=OICDatabase(DB_PATH)
-                    try:
-                        db.initialize_schema()
-                        recover_old_runs(db)
-                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
-                        if any(latest.get(job["job_id"])!=job for job in jobs):
-                            raise RuntimeError("Job queue changed; start again")
-                        for index,job in enumerate(jobs,1):
-                            if self.stop_event.is_set():
-                                break
-                            jid=job["job_id"]
-                            prep=job["preparation_id"]
-                            saved=db.get_preparation(prep)
-                            if not saved or saved["status"]!="READY":
-                                raise RuntimeError(f"{jid}: JOB PLAN REQUIRED")
-                            stored=normalize_settings(json.loads(saved["summary_json"])["plan_settings"])
-                            if not stored.get("scope"):
-                                stored["scope"]=[k for k in catalogs if db.conn.execute(
-                                    "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
-                            if stored!=job["config"]:
-                                raise RuntimeError(f"{jid}: configuration differs from saved plan; JOB PLAN REQUIRED")
-                            self.call_from_thread(self.job_operation_started,jid,f"START COLLECTION {index}/{len(jobs)}")
-                            result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
-                                on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
-                            active=bool(db.active_runs())
-                            summary=json.loads(db.get_preparation(prep)["summary_json"])
-                            export=summary.get("excel_export",{})
-                            state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() else "PARTIAL" if result else "COMPLETED"
-                            outcomes.append((jid,state,export.get("status","-")))
-                            jid=None
-                            if state!="COMPLETED":
-                                break
-                    finally:
-                        db.close()
-            except Exception as exc:
-                error=str(exc)
-                if jid:
-                    outcomes.append((jid,"ERROR","-"))
-            finally:
-                self.call_from_thread(self.all_collection_finished,outcomes,len(jobs),error)
+            return _shared_all_collection_worker(self,jobs,catalogs)
+
 
         def all_collection_progress(self,snapshot):
             if not snapshot:
@@ -4935,64 +5964,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         @work(thread=True,group="prepare-jobs",exclusive=True)
         def prepare_pending_jobs_worker(self,pending,catalogs):
-            from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_prepare
-            errors=[]
-            completed=0
-            stopped=False
-            try:
-                with supervisor_lock():
-                    db=OICDatabase(DB_PATH)
-                    try:
-                        db.initialize_schema()
-                        recover_old_runs(db)
-                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
-                        if any(latest.get(job["job_id"])!=job for job in pending):
-                            raise RuntimeError("Pending job queue changed; start JOB PLAN again")
-                        for job in pending:
-                            if self.stop_event.is_set():
-                                stopped=True
-                                break
-                            jid=job["job_id"]
-                            self.call_from_thread(self.job_operation_started,jid,"PREPARING")
-                            summary={}
-                            def persist(**changes):
-                                with applied_list_write_lock(JOB_LIST_PATH):
-                                    data=read_applied_jobs()
-                                    item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
-                                    if not item or item["config"]!=job["config"] or item["status"]!="PENDING":
-                                        raise RuntimeError(f"{jid} changed during preparation")
-                                    item.update(changes)
-                                    item["updated_at"]=datetime.now(timezone.utc).isoformat()
-                                    save_applied_jobs(JOB_LIST_PATH,data)
-                            def progress(event,**data):
-                                if event=="preparation_created":
-                                    persist(preparation_id=data["preparation_id"],error=None)
-                                elif event=="summary":
-                                    summary.update(data["summary"])
-                                self.call_from_thread(self.prepare_progress,event,data)
-                            try:
-                                result=run_prepare(db,catalogs=catalogs,on_progress=progress,stop_event=self.stop_event,
-                                    mode="plan",settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
-                                if result==130:
-                                    stopped=True
-                                    break
-                                prep=summary.get("preparation")
-                                saved=db.get_preparation(prep) if prep else None
-                                if result==0 and saved and saved["status"]=="READY":
-                                    persist(preparation_id=prep,status="READY",error=None)
-                                    completed+=1
-                                else:
-                                    raise ValueError("Plan incomplete")
-                            except ValueError as exc:
-                                persist(error=str(exc))
-                                errors.append(f"{jid}: {exc}")
-                            self.call_from_thread(self.poll_jobs,True)
-                    finally:
-                        db.close()
-            except Exception as exc:
-                errors.append(str(exc))
-            finally:
-                self.call_from_thread(self.pending_jobs_finished,completed,errors,stopped or self.stop_event.is_set(),len(pending))
+            return _shared_prepare_pending_jobs_worker(self,pending,catalogs)
+
 
         def job_operation_started(self,jid,state):
             self.active_job_id=jid
@@ -5026,17 +5999,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         @work(thread=True,group="export-catalog",exclusive=True)
         def export_catalog_worker(self,catalogs):
-            from oic_all_dim import export_catalog_excel,supervisor_lock
-            result=None
-            error=None
-            try:
-                with supervisor_lock():
-                    result=export_catalog_excel(catalogs,on_progress=lambda message:self.call_from_thread(
-                        self.catalog_export_progress,message),stop=self.stop_event.is_set)
-            except Exception as exc:
-                error=str(exc)
-            finally:
-                self.call_from_thread(self.export_catalog_finished,result,error)
+            return _shared_export_catalog_worker(self,catalogs)
+
 
         def catalog_export_progress(self,message):
             self.query_one("#status",Static).update(message)
@@ -5339,27 +6303,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         @work(thread=True, group="prepare-all-dimensions", exclusive=True)
         def prepare_dimensions_worker(self, catalogs, cookie, token, mode="members") -> None:
-            client = None
-            result = 1
-            error = None
-            failed = False
-            try:
-                from oic_all_dim import (prepare_from_collector, authentication_lock,
-                                         credential_values, publish_credentials, CollectionError, log)
-                # Use the existing native curl discovery client; it publishes credentials under the shared lock.
-                # Plan-only mode remains fully offline.
-                result = prepare_from_collector(catalogs, client,
-                    lambda event, **data: self.call_from_thread(self.prepare_progress, event, data),
-                    self.stop_event,mode=mode)
-            except Exception as exc:
-                failed = True
-                error = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__
-            finally:
-                try:
-                    if client is not None:
-                        client.close()
-                finally:
-                    self.call_from_thread(self.prepare_finished, result, error, failed)
+            return _shared_prepare_dimensions_worker(self,catalogs,cookie,token,mode)
+
 
         def prepare_progress(self, event, data) -> None:
             if event=="preparation_created":
@@ -5540,85 +6485,8 @@ def launch_terminal_ui(args, return_app: bool = False):
 
         @work(thread=True,group="catalog-workflow",exclusive=True)
         def catalog_workflow_worker(self,mode,cookie,token):
-            client=None
-            errors=[]
-            snapshot=None
-            try:
-                from oic_verify_fields import OICClient as VerifyClient, verify_saved_catalog, safe_error
-                from oic_all_dim import ensure_shared_auth,recover_session,needs_auth_recovery,credential_values
-                cookie,token=ensure_shared_auth("AH",self.stop_event.is_set)
-                client=VerifyClient(cookie,token)
-                client.shared_auth=True
-                client.auth_stop=self.stop_event.is_set
-                for phase in (("catalog","verify") if mode=="all" else (mode,)):
-                    for code in QUERY_PROFILES:
-                        for kind in CUBE_TYPES:
-                            if self.stop_event.is_set():
-                                return
-                            key=f"{code}/{kind}"
-                            while not self.stop_event.is_set():
-                                try:
-                                    if phase=="catalog":
-                                        self.call_from_thread(self.catalog_phase,"REFRESH CATALOG",key)
-                                        if jwt_info(client.token)["status"]!="VALID" or int(decode_jwt_payload(client.token).get("exp",0))<=time.time()+120:
-                                            client.refresh_token(code)
-                                        catalog=discover_fields(code,client.token,client.cookie,cube_type=kind)
-                                        current=load_web_catalog(code,kind)
-                                        self.call_from_thread(self.catalog_discovery_event,code,kind,current,None)
-                                        if any("incomplete XMLA metadata" in str(e) for e in catalog.get("errors",[])):
-                                            errors.append(key+" incomplete metadata")
-                                    else:
-                                        self.call_from_thread(self.catalog_phase,"CHECK VERIFIED",key)
-                                        current=load_web_catalog(code,kind)
-                                        if not current.get("web_scope_ready"):
-                                            if cube_status(code,kind)["status"]=="NOT_AVAILABLE":
-                                                break
-                                            raise ValueError("Missing web catalog; refresh first")
-                                        current=verify_saved_catalog(client,code,kind,current,
-                                            stop=self.stop_event.is_set,
-                                            progress=lambda n,total: self.call_from_thread(self.catalog_field_progress,key,n,total) if n==total or n%25==0 else None)
-                                        self.call_from_thread(self.catalog_discovery_event,code,kind,current,None)
-                                except Exception as exc:
-                                    if self.stop_event.is_set():
-                                        return
-                                    if needs_auth_recovery(exc,client.token):
-                                        cookie,token=recover_session(self.stop_event.is_set)
-                                        client.close()
-                                        client=VerifyClient(cookie,token)
-                                        client.shared_auth=True
-                                        client.auth_stop=self.stop_event.is_set
-                                        continue
-                                    error=safe_error(exc,(cookie,token,client.cookie,client.token))
-                                    if cube_status(code,kind)["status"]=="NOT_AVAILABLE" and not any(x in error.upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
-                                        self.call_from_thread(self.info,key+" | NOT AVAILABLE","warning")
-                                        break
-                                    errors.append(key+": "+error[:180])
-                                    self.call_from_thread(self.catalog_discovery_event,code,kind,None,error[:180])
-                                    if any(x in error.upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
-                                        return
-                                break
-                    if errors:
-                        break
-                if mode in ("all","verify") and not self.stop_event.is_set() and not errors:
-                    try:
-                        export_verified_catalogs()
-                    except (OSError,ValueError) as exc:
-                        self.call_from_thread(self.info,"Local verification saved; bundle export failed: "+type(exc).__name__,"warning")
-            except Exception as exc:
-                errors.append(str(exc)[:180])
-            finally:
-                if client is not None:
-                    try:
-                        if client.token and (client.token!=token or client.cookie!=cookie) and not any(x in " ".join(errors).upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
-                            self.call_from_thread(self.collection_auth_updated,client.token,client.cookie,False)
-                    finally:
-                        client.close()
-                try:
-                    from oic_all_dim_prepare import load_all_catalogs
-                    snapshot=load_all_catalogs()
-                except Exception as exc:
-                    errors.append(str(exc)[:180])
-                self.call_from_thread(self.catalog_refresh_finished,snapshot,mode,errors)
+            return _shared_catalog_workflow_worker(self,mode,cookie,token)
+
 
         def catalog_phase(self,phase,key):
             self.query_one("#status",Static).update(f"{phase} / {key}")
@@ -7175,6 +8043,8 @@ def main() -> int:
         )
     )
 
+    parser.add_argument("--ui-backend",action="store_true",help=argparse.SUPPRESS)
+    parser.add_argument("--legacy-ui",action="store_true",help="Open the previous Textual interface")
     parser.add_argument("--job-designer",action="store_true")
     parser.add_argument("--jobs-file",default=str(JOB_LIST_PATH))
     parser.add_argument("--edit-job")
@@ -7250,9 +8120,14 @@ def main() -> int:
     if args.headless or args.test_only:
         return run_headless(args)
 
+    if args.ui_backend:
+        return run_ui_backend(args)
+
     try:
-        launch_terminal_ui(args)
-        return 0
+        if args.legacy_ui:
+            launch_terminal_ui(args)
+            return 0
+        return launch_opentui(args)
 
     except RuntimeError as exc:
         print(

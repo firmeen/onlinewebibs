@@ -3098,7 +3098,7 @@ def main():
             recover_old_runs(db)
             if args.export_only:
                 from oic_all_dim_prepare import load_all_catalogs,matching_preparation
-                prep=select_execution_plan(db,load_all_catalogs(),args.prep_id)
+                prep=db.get_preparation(args.prep_id) if args.prep_id else select_execution_plan(db,load_all_catalogs())
                 if not prep:
                     raise RuntimeError("No matching preparation")
                 return export_consolidated_excel(db,prep["id"])

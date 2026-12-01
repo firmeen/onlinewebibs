@@ -680,20 +680,21 @@ class OICDatabase:
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING')""",
                         (r["id"],prep,r["job"],r["cube"],r.get("parent"),canonical(r["scope"]),
                          r["mdx"],r["payload"],digest(r["payload"]),r["timeout"],r["potential_cells"]))
-            # Preserve a special timeout already granted by recovery.
-            for row in self.conn.execute("""SELECT r.id,r.scope_json,r.timeout,j.scope_json
+            recovered=self.retry_failed(prep,in_transaction=True,timeout=settings["timeout"],previous_timeout=old["timeout"])
+            # Include newly requeued failures in the same runtime-settings update.
+            for row in self.conn.execute("""SELECT r.id,r.scope_json,r.timeout,j.scope_json,r.error
                 FROM oic_requests r JOIN oic_jobs j ON j.prep=r.prep AND j.id=r.job
                 WHERE r.prep=? AND r.status IN ('PENDING','RETRY','STANDBY')""",(prep,)).fetchall():
-                rid,raw,timeout,job_raw = row
+                rid,raw,timeout,job_raw,error = row
                 scope=json.loads(raw)
                 js=json.loads(job_raw)
                 scope.update(workers=settings["workers"],worker_id=js["worker_id"],
                              delay=settings["delay"])
-                new_timeout = max(timeout,settings["timeout"]) if timeout > old["timeout"] else settings["timeout"]
+                extended=timeout>old["timeout"] or (timeout>=120 and str(error or "").startswith("RESPONSE_TIMEOUT"))
+                new_timeout=max(timeout,settings["timeout"]) if extended else settings["timeout"]
                 scope["timeout"]=new_timeout
                 self.conn.execute("UPDATE oic_requests SET scope_json=?,timeout=? WHERE id=?",
                                   (canonical(scope),new_timeout,rid))
-            recovered=self.retry_failed(prep,in_transaction=True,timeout=settings["timeout"],previous_timeout=old["timeout"])
             after = self.coverage(prep)
             if before != after or before_jobs != self.coverage_by_job(prep):
                 raise RuntimeError("Replan changed planned or covered cells; rolled back")

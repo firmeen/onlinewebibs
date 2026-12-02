@@ -78,6 +78,9 @@ OIC_OUTPUT_DIR=output
 1. ดับเบิลคลิก **START OIC** บน Desktop
 2. รอระบบ AUTO AUTH เข้าสู่ระบบสำเร็จ
 3. กด **SETTINGS**
+
+   ![ตำแหน่งปุ่ม SETTINGS มุมขวาบนของ Main Collector](docs/images/01-settings.png)
+
 4. กด **REFRESH ALL**
 5. รอจนการเตรียมข้อมูลเสร็จสมบูรณ์
 
@@ -94,6 +97,9 @@ REFRESH ALL จะดำเนินการตามลำดับโดย�
 ## 1.5 สร้าง Job สำหรับเก็บข้อมูลทั้งหมด
 
 1. กด **+ JOB** ในส่วน JOB MANAGEMENT
+
+   ![ตำแหน่งปุ่ม + JOB ใน JOB MANAGEMENT](docs/images/02-add-job.png)
+
 2. กด **SELECT ALL** เพื่อเลือกทุกหมวดประกันภัยและทุกประเภทปีที่รองรับ
 3. กำหนด Request Configuration
 
@@ -195,6 +201,8 @@ REFRESH ALL จะดำเนินการตามลำดับโดย�
 ## 2.6 เปิดดูผลลัพธ์
 
 กด **OUTPUT** ใน Main Collector เพื่อเปิดโฟลเดอร์ผลลัพธ์
+
+![ตำแหน่งปุ่ม OUTPUT มุมขวาบนของ Main Collector](docs/images/03-output.png)
 
 ไฟล์ Excel จากการเก็บข้อมูลทั้งหมดจะอยู่ภายใน
 

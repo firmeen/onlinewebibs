@@ -22,7 +22,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from functools import lru_cache
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -442,6 +443,57 @@ def read_env():
             value=value[1:-1]
         values[key.strip()]=value
     return values
+
+
+THAILAND_TZ = timezone(timedelta(hours=7))
+
+
+@lru_cache(maxsize=1)
+def schedule_config():
+    """Read one schedule per process. Restart all windows after editing .env."""
+    env = read_env()
+    enabled = env.get("OIC_SCHEDULE_ENABLED", "true").strip().lower()
+    if enabled not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+        raise RuntimeError("OIC_SCHEDULE_ENABLED must be true or false")
+
+    def minutes(key, default):
+        value = env.get(key, default).strip()
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            raise RuntimeError(f"{key} must use HH:MM")
+        hour, minute = map(int, value.split(":"))
+        return hour * 60 + minute
+
+    auth = minutes("OIC_AUTH_START_TIME", "08:20")
+    collection = minutes("OIC_COLLECTION_START_TIME", "08:30")
+    stop = minutes("OIC_STOP_TIME", "17:30")
+    if not auth <= collection < stop:
+        raise RuntimeError("Schedule requires AUTH_START <= COLLECTION_START < STOP")
+    return enabled in ("true", "1", "yes", "on"), auth, collection, stop
+
+
+def schedule_available(mode, at=None):
+    enabled, auth, collection, stop = schedule_config()
+    if mode not in ("auth", "collection"):
+        raise ValueError("Unknown schedule mode")
+    if not enabled:
+        return True
+    now = datetime.fromtimestamp(time.time() if at is None else at, THAILAND_TZ)
+    minute = now.hour * 60 + now.minute
+    return (auth if mode == "auth" else collection) <= minute < stop
+
+
+def next_schedule_start(mode, at=None):
+    at = time.time() if at is None else at
+    if schedule_available(mode, at=at):
+        return at
+    _, auth, collection, _ = schedule_config()
+    minute = auth if mode == "auth" else collection
+    now = datetime.fromtimestamp(at, THAILAND_TZ)
+    opening = now.replace(hour=minute // 60, minute=minute % 60,
+                          second=0, microsecond=0)
+    if opening <= now:
+        opening += timedelta(days=1)
+    return opening.timestamp()
 
 
 def credential_values():
@@ -1230,7 +1282,7 @@ def replay_raw_response(r):
 
 def stopped(db,rid):
     run=db.run(rid)
-    return not run or bool(run["stop"]) or run["state"]!="RUNNING"
+    return not run or bool(run["stop"]) or run["state"]!="RUNNING" or not schedule_available("collection")
 
 
 def wait_seconds(seconds,check=lambda:False):
@@ -2928,7 +2980,7 @@ def wait_workers_ready(db,rid,count,stop_event=None,on_progress=None):
     end=time.monotonic()+STARTUP_TIMEOUT
     next_progress=0
     while time.monotonic()<end:
-        if stop_event is not None and stop_event.is_set():
+        if stopped(db,rid) or (stop_event is not None and stop_event.is_set()):
             db.stop(rid)
             return
         if on_progress is not None and time.monotonic()>=next_progress:
@@ -3399,8 +3451,21 @@ def run_extraction(db,workers=None,stop_event=None,on_progress=None,prep_id=None
         progress=db.progress(prep["id"])
         log(f"No pending work | {progress}")
         return int(bool(failed_exports) or any(k in progress for k in ("FAILED","NEEDS_REPREPARE")))
+    def check_stop():
+        return not schedule_available("collection") or (stop_event is not None and stop_event.is_set())
+
+    if check_stop():
+        log("WAITING SCHEDULE | Collection window closed")
+        return 130
     auth_cube=(settings.get("scope") or ["AH/FY"])[0].split("/")[0]
-    ensure_shared_auth(auth_cube,stop_event.is_set if stop_event is not None else lambda:False)
+    try:
+        ensure_shared_auth(auth_cube,check_stop)
+    except CollectionError as exc:
+        if exc.kind=="USER_STOP":
+            return 130
+        raise
+    if check_stop():
+        return 130
     rid=db.start_run(prep["id"],workers,min(workers,prep["concurrency"]),os.getpid(),psutil.Process().create_time())
     configure_log(OUTPUT/"runs"/rid/"run.log",console_output=on_progress is None)
     code=0

@@ -590,8 +590,9 @@ class OICDatabase:
         self.conn.execute("UPDATE oic_workers SET slot=0 WHERE owner=?",(owner,))
 
     def pressure(self,rid,seconds):
-        self.conn.execute("UPDATE oic_runs SET cooldown=max(cooldown,?),allowed=max(1,allowed-1) WHERE id=?",
-                          (time.time()+seconds,rid))
+        self.conn.execute(
+            "UPDATE oic_runs SET cooldown=max(cooldown,?) WHERE id=?",
+            (time.time()+seconds,rid))
 
     def reprepare_request(self, parent, children):
         with self.transaction():

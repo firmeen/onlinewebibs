@@ -19,6 +19,9 @@ from oic_all_dim import (
     auth_status,
     credential_values,
     run_auto_auth,
+    schedule_available,
+    next_schedule_start,
+    THAILAND_TZ,
 )
 
 
@@ -149,7 +152,7 @@ class AutoAuthMonitor:
     def log(self, message, style="white"):
 
         self.history.append((
-            datetime.now().strftime("%H:%M:%S"),
+            datetime.now(THAILAND_TZ).strftime("%H:%M:%S"),
             message,
             style,
         ))
@@ -161,7 +164,7 @@ class AutoAuthMonitor:
         if not value:
             return "-"
 
-        return datetime.fromtimestamp(value).strftime(
+        return datetime.fromtimestamp(value, THAILAND_TZ).strftime(
             "%Y-%m-%d %H:%M:%S"
         )
 
@@ -203,26 +206,21 @@ class AutoAuthMonitor:
             self.log(
                 "NEXT AUTH: "
                 + self.format_time(
-                    self.last_auth + INTERVAL
+                    self.next_auth_time()
                 )
             )
 
 
-    def next_auth_time(self):
+    def next_auth_time(self, now=None):
 
-        scheduled = (
-            self.last_auth + INTERVAL
-            if self.last_auth
-            else self.started_at
-        )
-
-        return max(
-            scheduled,
+        now = time.time() if now is None else now
+        scheduled = max(
+            now,
+            self.last_auth + INTERVAL if self.last_auth else self.started_at,
             self.retry_at,
-            float(
-                auth_status().get("retry_not_before") or 0
-            ),
+            float(auth_status().get("retry_not_before") or 0),
         )
+        return next_schedule_start("auth", at=scheduled)
 
 
     # ========================================================
@@ -230,6 +228,10 @@ class AutoAuthMonitor:
     # ========================================================
 
     def execute_auth(self):
+
+        if not schedule_available("auth"):
+            self.operation = "WAITING SCHEDULE"
+            return
 
         self.operation = "AUTHENTICATING"
         self.env_state = "UPDATING"
@@ -264,6 +266,7 @@ class AutoAuthMonitor:
 
             run_auto_auth(
                 force=True,
+                stop=lambda: not schedule_available("auth"),
             )
 
             # Reload both credentials from the updated .env.
@@ -322,11 +325,17 @@ class AutoAuthMonitor:
             self.log(
                 "NEXT AUTH: "
                 + self.format_time(
-                    self.last_auth + INTERVAL
+                    self.next_auth_time()
                 )
             )
 
         except Exception as exc:
+
+            if getattr(exc, "kind", "") == "USER_STOP" and not schedule_available("auth"):
+                self.operation = "WAITING SCHEDULE"
+                self.env_state = "LOADED"
+                self.log("AUTH WINDOW CLOSED", "yellow")
+                return
 
             self.failures += 1
 
@@ -428,13 +437,14 @@ class AutoAuthMonitor:
         countdown = (
             "RUNNING"
             if self.operation == "AUTHENTICATING"
-            else f"{minutes:02}:{seconds:02}"
+            else self.format_duration(remaining)
         )
 
         styles = {
             "IDLE": "bold white",
             "AUTHENTICATING": "bold cyan",
             "RETRY WAIT": "bold yellow",
+            "WAITING SCHEDULE": "bold yellow",
         }
 
         overview.add_row(
@@ -699,7 +709,13 @@ class AutoAuthMonitor:
                 # Existing authentication locks serialize login
                 # and recovery operations.
 
-                if now >= self.next_auth_time():
+                if not schedule_available("auth", at=now):
+
+                    if self.operation != "WAITING SCHEDULE":
+                        self.log("AUTH WINDOW CLOSED", "yellow")
+                    self.operation = "WAITING SCHEDULE"
+
+                elif now >= self.next_auth_time(now):
 
                     self.execute_auth()
 

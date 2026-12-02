@@ -1097,9 +1097,23 @@ class OICClient:
             self.session.close()
 
 
-def parse_xmla(data,scope):
+def parse_xmla(data,scope,*,export_mode=False,captions=None):
     try:
-        root=checked_root(data)
+        if export_mode:
+            from lxml import etree
+            parser=etree.XMLParser(resolve_entities=False,no_network=True,
+                                   load_dtd=False,recover=False,
+                                   remove_comments=True,remove_pis=True)
+            try:
+                root=etree.fromstring(data,parser=parser)
+            except etree.XMLSyntaxError as exc:
+                raise ValueError("Malformed XMLA XML") from exc
+            if root.getroottree().docinfo.doctype:
+                raise ValueError("Unexpected XMLA document type")
+            if any(local(e.tag) in ("Fault","Error") for e in root.iter()):
+                raise ValueError("XMLA fault/error")
+        else:
+            root=checked_root(data)
     except (ET.ParseError,ValueError) as exc:
         kind="SOAP_FAULT" if "fault/error" in str(exc).lower() else "INVALID_XML"
         raise CollectionError(kind,"Invalid XMLA dataset or server fault") from None
@@ -1146,6 +1160,11 @@ def parse_xmla(data,scope):
         formatted=cell.findtext(f"{{{MD_NS}}}FmtValue")
         cells[ordinal]=(value.text if value is not None else None,formatted)
     updated=next((n.text for n in root.iter() if local(n.tag)=="LastDataUpdate"),None)
+    if captions is not None:
+        # Reuse the validated tree instead of parsing the raw response again.
+        captions.update({node.findtext(f"{{{MD_NS}}}UName"):node.findtext(f"{{{MD_NS}}}Caption")
+                         for node in root.iter(f"{{{MD_NS}}}Member")
+                         if node.findtext(f"{{{MD_NS}}}UName")})
     return years,rows,cells,updated
 
 
@@ -1241,6 +1260,8 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
     current_cube=None
     missing_members=0
     last_report=0.0
+    started=time.monotonic()
+    header_format=integer_format=decimal_format=None
 
     def report(status,error=None):
         nonlocal last_report
@@ -1258,11 +1279,9 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
         if not total:
             report("EMPTY")
             return 0
-        from openpyxl import Workbook
-        from openpyxl.cell import WriteOnlyCell
+        import xlsxwriter
         root.mkdir(parents=True,exist_ok=True)
         staging.mkdir()
-        from openpyxl.styles import Font, PatternFill, Alignment
         from oic_all_dim_prepare import classify_fields
         from collections import Counter
 
@@ -1344,12 +1363,6 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
                 return "ไม่ระบุ"
             return label
 
-        def raw_captions(data):
-            # XMLA captions are a display-only fallback when inventory lacks one.
-            return {node.findtext(f"{{{MD_NS}}}UName"):clean_caption(node.findtext(f"{{{MD_NS}}}Caption"))
-                    for node in ET.fromstring(data).iter(f"{{{MD_NS}}}Member")
-                    if node.findtext(f"{{{MD_NS}}}UName")}
-
         def value(raw):
             if raw is None:
                 return None
@@ -1371,55 +1384,61 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
                 pass
             return str(raw)
 
-        def append(target,items,header=False):
-            cells=[]
-            for item in items:
+        def append(target,row,items):
+            for col,item in enumerate(items):
                 if item is None:
-                    cells.append(None)
                     continue
-                cell=WriteOnlyCell(target,value=item)
-                if isinstance(item,str):
-                    cell.data_type="s"
-                elif isinstance(item,(int,float)) and not header:
-                    cell.number_format="0.###############" if isinstance(item,float) else "0"
-                if header:
-                    cell.font=Font(bold=True,color="FFFFFF")
-                    cell.fill=PatternFill("solid",fgColor="17365D")
-                    cell.alignment=Alignment(vertical="center",wrap_text=True)
-                cells.append(cell)
-            target.append(cells)
+                if isinstance(item,int):
+                    result=target.write_number(row,col,item,integer_format)
+                elif isinstance(item,float):
+                    result=target.write_number(row,col,item,decimal_format)
+                else:
+                    # Match openpyxl's existing Excel text-length limit.
+                    result=target.write_string(row,col,str(item)[:32767])
+                if result!=0:
+                    raise RuntimeError(f"Excel write failed: row={row+1}, col={col+1}, code={result}")
 
-        from openpyxl.utils import get_column_letter
         year_types={"FY":"ปีบัญชี","UY":"ปีรับประกัน","AY":"ปีอุบัติเหตุ"}
 
         def finish_sheet():
             nonlocal sheet
             if sheet is not None:
-                last_col=get_column_letter(len(cube_schema[current_cube][2]))
-                sheet.auto_filter.ref=f"A1:{last_col}{part_rows+1}"
-                sheet.close()
+                sheet.autofilter(0,0,part_rows,len(cube_schema[current_cube][2])-1)
                 sheet=None
 
         def begin_sheet(cube):
             nonlocal wb,sheet,part_rows,current_cube
+            nonlocal header_format,integer_format,decimal_format
             if wb is None:
-                wb=Workbook(write_only=True)
+                path=staging/f"OIC_DATA_{len(files)+1:03d}.xlsx"
+                wb=xlsxwriter.Workbook(str(path),{
+                    "constant_memory":True,
+                    "strings_to_formulas":False,
+                    "strings_to_urls":False,
+                    "strings_to_numbers":False,
+                    "tmpdir":str(staging),
+                    "use_zip64":True,
+                })
+                header_format=wb.add_format({"bold":True,"font_color":"#FFFFFF",
+                    "bg_color":"#17365D","valign":"vcenter","text_wrap":True})
+                integer_format=wb.add_format({"num_format":"0"})
+                decimal_format=wb.add_format({"num_format":"0.###############"})
             category,kind=cube.split("/")
-            sheet=wb.create_sheet(f"{category} {year_types[kind]}")
+            sheet=wb.add_worksheet(f"{category} {year_types[kind]}")
             current_cube=cube
             part_rows=0
-            sheet.freeze_panes="A2"
-            sheet.row_dimensions[1].height=34
+            sheet.freeze_panes(1,0)
+            sheet.set_row(0,34)
             headers=cube_schema[cube][2]
-            for idx,label in enumerate(headers,1):
-                sheet.column_dimensions[get_column_letter(idx)].width=12 if idx==1 else 28 if idx<=3 else min(36,max(18,len(label)*0.85))
-            append(sheet,headers,header=True)
+            for idx,label in enumerate(headers):
+                sheet.set_column(idx,idx,12 if idx==0 else 28 if idx<=2 else min(36,max(18,len(label)*0.85)))
+            if sheet.write_row(0,0,[label[:32767] for label in headers],header_format)!=0:
+                raise RuntimeError(f"Excel header write failed: {cube}")
 
         def save_part():
             nonlocal wb,sheet
             finish_sheet()
             path=staging/f"OIC_DATA_{len(files)+1:03d}.xlsx"
-            wb.save(path)
             wb.close()
             wb=sheet=None
             files.append(path)
@@ -1441,18 +1460,20 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
             data=raw.read_bytes()
             if digest(data)!=r["response_hash"]:
                 raise RuntimeError(f"Raw response hash mismatch: {r['id'][:12]}")
-            years,axes,cells,updated=parse_xmla(data,scope)
+            cube=r["cube"]
+            hierarchy=scope["hierarchy"]
+            needs_captions=any(not captions.get((cube,scope["year_hierarchy"],year)) for year in scope["years"]) or (
+                hierarchy and any(not captions.get((cube,hierarchy,member)) for member in scope["members"]))
+            axis_captions={}
+            years,axes,cells,updated=parse_xmla(data,scope,export_mode=True,
+                                               captions=axis_captions if needs_captions else None)
+            if axis_captions:
+                axis_captions={name:clean_caption(caption) for name,caption in axis_captions.items()}
             grouped={}
             for idx,(member,measure) in enumerate(axes):
                 for yi,year in enumerate(years):
                     grouped.setdefault((year,member),{})[measure]=value(cells.get(idx*len(years)+yi,(None,None))[0])
-            cube=r["cube"]
             measures,dimensions,_=cube_schema[cube]
-            hierarchy=scope["hierarchy"]
-            axis_captions={}
-            if any(not captions.get((cube,scope["year_hierarchy"],year)) for year in years) or (
-                    hierarchy and any(not captions.get((cube,hierarchy,member)) for member in scope["members"])):
-                axis_captions=raw_captions(data)
             for (year,member),values in grouped.items():
                 if wb is None:
                     begin_sheet(cube)
@@ -1467,7 +1488,7 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
                     year_label=int(year_label)
                 view=dimensions[hierarchy] if hierarchy else "ภาพรวม"
                 member_label=member_caption(cube,hierarchy,member,axis_captions) if hierarchy else "รวมทั้งหมด"
-                append(sheet,[year_label,view,member_label,*[values.get(m) for m in measures]])
+                append(sheet,part_rows+1,[year_label,view,member_label,*[values.get(m) for m in measures]])
                 part_rows+=1
                 rows_written+=1
             done+=1
@@ -1488,7 +1509,8 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
         if missing_members:
             log(f"EXCEL | {missing_members:,} missing display captions shown as ไม่ระบุ")
         report("SAVED")
-        log(f"EXCEL SAVED | {len(files)} file(s) | {rows_written:,} rows | {root}")
+        log(f"EXCEL SAVED | {len(files)} file(s) | {rows_written:,} rows | "
+            f"{time.monotonic()-started:.2f}s | XlsxWriter / lxml | {root}")
         return 0
     except (Exception,KeyboardInterrupt) as exc:
         error=f"{type(exc).__name__}: {exc}"[:300]
@@ -1498,8 +1520,7 @@ def export_consolidated_excel(db,prep,rid=None,on_progress=None):
     finally:
         if wb is not None:
             try:
-                if sheet is not None:
-                    sheet.close()
+                # Close temporary worksheet streams before deleting staging on failure.
                 wb.close()
             except Exception:
                 pass

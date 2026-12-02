@@ -42,9 +42,7 @@ if not exist "START_ALL.bat" goto :FAILED
 if not exist "oic_all_dim.py" goto :FAILED
 if not exist "requirements.txt" goto :FAILED
 
-if not exist ".env" (
-    if not exist ".env.example" goto :FAILED
-)
+if not exist ".env.example" goto :FAILED
 
 echo         [OK] Project files found.
 echo.
@@ -362,13 +360,14 @@ copy /Y ".env.example" ".env" >nul
 
 if errorlevel 1 goto :FAILED
 
-"%PYTHON%" %PYTHON_ARGS% -c "from pathlib import Path; from dotenv import dotenv_values; p=Path('.env'); d=dotenv_values(p,encoding='utf-8-sig',interpolate=False); missing=[k+'='+v for k,v in [('USER',''),('PASSWORD',''),('OIC_OUTPUT_DIR','output')] if k not in d]; f=p.open('a',encoding='utf-8'); f.write('\n'+'\n'.join(missing)+'\n' if missing else ''); f.close()"
-
-if errorlevel 1 goto :FAILED
-
 echo         [OK] Environment file created.
 
 :ENV_READY
+
+REM Append missing keys from the template only. Preserve existing values and comments.
+"%PYTHON%" %PYTHON_ARGS% -c "from pathlib import Path; from dotenv import dotenv_values; p=Path('.env'); d=dotenv_values(p,encoding='utf-8-sig',interpolate=False); defaults=dotenv_values('.env.example',encoding='utf-8-sig',interpolate=False); missing=[k for k in defaults if k not in d]; payload=('\n# Missing configuration defaults added by SETUP\n'+'\n'.join(k+'='+(defaults[k] or '') for k in missing)+'\n').encode('utf-8') if missing else b''; f=p.open('ab'); f.write(payload); f.close(); print('        [OK] Added missing keys: '+', '.join(missing) if missing else '        [OK] All configuration keys present.')"
+
+if errorlevel 1 goto :FAILED
 
 echo.
 
@@ -380,13 +379,36 @@ set "STEP=OIC account configuration"
 
 echo [08/09] Configuring OIC account...
 echo.
-echo         Please configure the following values:
+echo         STEP 1 - REQUIRED: OIC ACCOUNT
+echo         Enter your authorized OIC username and password.
 echo.
 echo         USER=your_username
 echo         PASSWORD=your_password
+echo.
+echo         If already configured, keep existing values.
+echo.
+echo         STEP 2 - OPTIONAL: OUTPUT AND DAILY SCHEDULE
+echo         Keep defaults unless changes are needed.
+echo         Schedule uses Thailand time UTC+7.
+echo.
 echo         OIC_OUTPUT_DIR=output
 echo.
-echo         AUTO AUTH manages Cookie and Bearer JWT automatically.
+echo         OIC_SCHEDULE_ENABLED=true
+echo         OIC_AUTH_START_TIME=08:20
+echo         OIC_COLLECTION_START_TIME=08:30
+echo         OIC_STOP_TIME=17:30
+echo.
+echo         Use HH:MM. Auth start must not exceed collection start.
+echo         Collection start must be before stop time.
+echo         Restart all OIC processes after changing schedule.
+echo.
+echo         STEP 3 - AUTOMATIC AUTHENTICATION
+echo         OIC_BEARER_TOKEN=
+echo         OIC_COOKIE=
+echo.
+echo         Leave existing values unchanged. AUTO AUTH manages them.
+echo         Empty values are fine for a new installation.
+echo.
 echo         Never upload or commit your .env file.
 echo.
 echo         Save the file with Ctrl+S and close Notepad.

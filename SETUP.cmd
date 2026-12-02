@@ -38,6 +38,7 @@ set "STEP=Project verification"
 echo [01/09] Checking project files...
 
 if not exist "oic_collector.py" goto :FAILED
+if not exist "START_ALL.bat" goto :FAILED
 if not exist "oic_all_dim.py" goto :FAILED
 if not exist "requirements.txt" goto :FAILED
 
@@ -440,6 +441,35 @@ echo         [OK] Environment file verified.
 if errorlevel 1 goto :FAILED
 
 REM ============================================================
+REM WINDOWS STARTUP - AUTO RESUME
+REM ============================================================
+
+set "STEP=Windows Startup shortcut"
+echo         Configuring automatic resume after Windows sign-in...
+
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command ^
+    "$ErrorActionPreference = 'Stop';" ^
+    "$startup = [Environment]::GetFolderPath('Startup');" ^
+    "if (-not $startup) { throw 'Current-user Startup folder not found.' };" ^
+    "$bat = Join-Path $env:OIC_ROOT 'START_ALL.bat';" ^
+    "if (-not (Test-Path -LiteralPath $bat -PathType Leaf)) { throw 'START_ALL.bat not found.' };" ^
+    "New-Item -ItemType Directory -Path $startup -Force | Out-Null;" ^
+    "$path = Join-Path $startup 'OIC Auto Resume.lnk';" ^
+    "$shell = New-Object -ComObject WScript.Shell;" ^
+    "$link = $shell.CreateShortcut($path);" ^
+    "$link.TargetPath = $env:ComSpec;" ^
+    "$link.Arguments = '/d /s /c ' + [char]34 + [char]34 + $bat + [char]34 + ' --resume' + [char]34;" ^
+    "$link.WorkingDirectory = $env:OIC_ROOT;" ^
+    "$link.Description = 'Resume the latest OIC collection after Windows sign-in';" ^
+    "$link.Save();" ^
+    "if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Startup shortcut was not saved.' };" ^
+    "$saved = $shell.CreateShortcut($path);" ^
+    "if ($saved.TargetPath -ine $link.TargetPath -or $saved.Arguments -ne $link.Arguments -or $saved.WorkingDirectory -ine $link.WorkingDirectory) { throw 'Startup shortcut verification failed.' };" ^
+    "Write-Host ('        [OK] Startup: ' + $path) -ForegroundColor Green;"
+
+if errorlevel 1 goto :FAILED
+
+REM ============================================================
 REM SETUP COMPLETED
 REM ============================================================
 
@@ -457,6 +487,7 @@ echo  PowerShell         : READY
 echo  Python Packages    : READY
 echo  Environment File   : READY
 echo  OIC Account        : CONFIGURED
+echo  Windows Startup    : AUTO RESUME ENABLED
 echo.
 echo  Administrator      : NOT REQUIRED
 echo  Execution Policy   : UNCHANGED
@@ -467,6 +498,7 @@ echo ============================================================
 echo.
 echo  Installation checks passed.
 echo  Actual OIC authentication and worker launching are not tested.
+echo  OIC resumes after Windows sign-in. Remove OIC Auto Resume.lnk from shell:startup to disable.
 echo.
 echo  Close existing Terminal windows before starting collection.
 echo.

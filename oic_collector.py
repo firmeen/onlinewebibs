@@ -2942,6 +2942,10 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.collect_all_selection = getattr(args, "collect_all_selection", None)
             self.collect_all_active = self.collect_all_selection is not None
             self.collect_all_attempted = set()
+            from oic_all_dim import schedule_config
+            self.schedule_armed = self.collect_all_active and schedule_config()[0]
+            self.schedule_paused = False
+            self.schedule_retry_phase = None
             self.active_selection_id = None
             self.selection_revision = None
             self.batch_process = None
@@ -3226,7 +3230,10 @@ def launch_terminal_ui(args, return_app: bool = False):
                 "AUTO AUTH WATCHDOG | ENABLED | Interval: 5s",
                 "success",
             )
-            if self.collect_all_active:
+            if self.schedule_armed:
+                self.set_interval(1.0, self.watch_collection_schedule)
+                self.call_after_refresh(self.watch_collection_schedule)
+            elif self.collect_all_active:
                 self.call_after_refresh(self.advance_collect_all)
 
         # ====================================================
@@ -4266,11 +4273,76 @@ def launch_terminal_ui(args, return_app: bool = False):
             )
 
 
+        def watch_collection_schedule(self):
+            """Only START ALL is armed for unattended daily resume."""
+            if not self.schedule_armed:
+                return
+            from datetime import datetime
+            from oic_all_dim import schedule_available, next_schedule_start, THAILAND_TZ
+
+            if not schedule_available("collection"):
+                if not self.schedule_paused:
+                    self.schedule_paused = True
+                    # Retry only a preparation phase interrupted by this schedule,
+                    # not an unrelated incomplete or incompatible saved catalog.
+                    if self.collect_all_active and self.catalog_running:
+                        self.schedule_retry_phase = (
+                            "verify" if "verify" in self.collect_all_attempted else "catalog"
+                        )
+                    elif self.collect_all_active and self.prepare_running:
+                        self.schedule_retry_phase = "members"
+                    self.action_stop_collection(scheduled=True)
+                if not self.busy and self.active_run is None:
+                    opening = datetime.fromtimestamp(
+                        next_schedule_start("collection"), THAILAND_TZ
+                    ).strftime("%Y-%m-%d %H:%M")
+                    self.query_one("#status", Static).update(
+                        f"WAITING SCHEDULE / Next collection {opening} ICT"
+                    )
+                    self.query_one("#stop", Button).disabled = False
+                return
+
+            if self.busy or self.catalog_running or self.prepare_running or self.auth_check_running or self.active_run is not None:
+                return
+            if self.schedule_paused:
+                self.schedule_paused = False
+                self.stop_event.clear()
+                self.collect_all_active = True
+                if self.schedule_retry_phase:
+                    self.collect_all_attempted.discard(self.schedule_retry_phase)
+            if self.collect_all_active:
+                self.query_one("#stop", Button).disabled = False
+                self.advance_collect_all()
+
         def advance_collect_all(self):
             """Reuse Main Collector operation handlers and completion callbacks."""
             if not self.collect_all_active:
                 return
             try:
+                if self.schedule_armed:
+                    from datetime import datetime
+                    from oic_all_dim import (schedule_available, auth_status,
+                                             credential_values, jwt_exp, THAILAND_TZ,
+                                             TOKEN_REFRESH_MARGIN)
+                    if not schedule_available("collection"):
+                        return
+                    status = auth_status()
+                    cookie, token = credential_values()
+                    login = float(status.get("last_login") or 0)
+                    expiry = jwt_exp(token)
+                    now = time.time()
+                    if (not cookie or not token or login <= 0
+                            or datetime.fromtimestamp(login, THAILAND_TZ).date()
+                            != datetime.fromtimestamp(now, THAILAND_TZ).date()
+                            or not schedule_available("auth", at=login)
+                            or expiry <= now + TOKEN_REFRESH_MARGIN
+                            or status.get("cookie_status") != "VALID"
+                            or status.get("expires") != expiry
+                            or status.get("state") != "IDLE"):
+                        self.query_one("#status", Static).update(
+                            "WAITING AUTH / Waiting for today's validated Cookie and JWT"
+                        )
+                        return
                 from oic_all_dim import OICDatabase, DB_PATH, execution_plan_matches
                 from oic_all_dim_prepare import (compatible_inventory, selected_cubes,
                                                  plan_settings, normalize_settings)
@@ -4324,12 +4396,11 @@ def launch_terminal_ui(args, return_app: bool = False):
                                  if v[0]["availability"] != "NOT_AVAILABLE"}
                     ready = {k for k, (p, c, f) in available.items()
                              if p["availability"] == "AVAILABLE" and c.get("web_scope_ready") and f}
-                    if not ready:
-                        if any(c.get("web_scope_ready") or f for _, c, f in available.values()):
+                    if ready != set(available):
+                        if (any(c.get("web_scope_ready") or f for _, c, f in available.values())
+                                and self.schedule_retry_phase != "catalog"):
                             raise RuntimeError("Catalog incomplete; update it in SETTINGS")
                         phase = "catalog"
-                    elif ready != set(available):
-                        raise RuntimeError("Catalog incomplete; update it in SETTINGS")
                     else:
                         verified = set()
                         for key, (_, _, fields) in available.items():
@@ -4340,10 +4411,10 @@ def launch_terminal_ui(args, return_app: bool = False):
                                     or any(f.get("verification_method") == "XMLA_EXECUTE"
                                            and f.get("verified_at") for f in fields)):
                                 verified.add(key)
-                        if not verified:
+                        if verified != set(available):
+                            if verified and self.schedule_retry_phase != "verify":
+                                raise RuntimeError("Verification incomplete; use VERIFY FIELDS in Main Collector")
                             phase = "verify"
-                        elif verified != set(available):
-                            raise RuntimeError("Verification incomplete; use VERIFY FIELDS in Main Collector")
                         else:
                             selected = selected_cubes(catalogs, settings)
                             if set(selected) != set(available):
@@ -4354,8 +4425,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                                     raise ValueError("No saved member inventory")
                                 compatible_inventory(db.conn, selected)
                             except ValueError:
-                                if db and db.conn.execute(
-                                        "SELECT 1 FROM oic_dimensions LIMIT 1").fetchone():
+                                if (db and db.conn.execute(
+                                        "SELECT 1 FROM oic_dimensions LIMIT 1").fetchone()
+                                        and self.schedule_retry_phase != "members"):
                                     raise RuntimeError("Member inventory incomplete or incompatible; use REFRESH MEMBERS in Main Collector")
                                 phase = "members"
                             else:
@@ -4368,6 +4440,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                 if phase in self.collect_all_attempted:
                     raise RuntimeError(f"{phase.upper()} still unavailable; update in Main Collector")
                 self.collect_all_attempted.add(phase)
+                self.schedule_retry_phase = None
                 self.info(f"START ALL | Preparing missing {phase.upper()}")
                 if phase == "members":
                     self.action_prepare_all_dimensions()
@@ -4377,11 +4450,19 @@ def launch_terminal_ui(args, return_app: bool = False):
                     raise RuntimeError(f"Could not start {phase.upper()}; use Main Collector")
             except Exception as exc:
                 self.collect_all_active = False
+                self.schedule_armed = False
+                self.schedule_paused = False
+                self.query_one("#stop", Button).disabled = not self.busy and self.active_run is None
                 self.info(f"START ALL | {exc}", "error")
                 self.query_one("#status", Static).update("START ALL / INCOMPLETE")
 
         def action_start_collection(self,jid=None,auto_plan=None) -> None:
             if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
+                return
+            from oic_all_dim import schedule_available
+            if not schedule_available("collection"):
+                if auto_plan is None:
+                    self.info("Collection window closed / WAITING SCHEDULE", "warning")
                 return
             try:
                 if auto_plan is not None:
@@ -4433,6 +4514,11 @@ def launch_terminal_ui(args, return_app: bool = False):
                             def progress(event, **data):
                                 if event == "summary":
                                     summary.update(data["summary"])
+                                prep_id = (data.get("preparation_id") if event == "preparation_created"
+                                           else summary.get("preparation") if event == "summary" else None)
+                                if prep_id:
+                                    self.call_from_thread(setattr, self, "collect_all_selection",
+                                                          {"mode": "resume", "prep_id": prep_id})
                                 self.call_from_thread(self.prepare_progress,event,data)
                             result = run_prepare(db,catalogs=catalogs,on_progress=progress,
                                 stop_event=self.stop_event,mode="plan",settings=auto_plan["config"],
@@ -4465,7 +4551,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                             export=summary.get("excel_export",{})
                             last=db.conn.execute("SELECT id,state FROM oic_runs WHERE prep=? ORDER BY created_at DESC LIMIT 1",(prep,)).fetchone()
                             external_stop=last and (not previous or last["id"]!=previous["id"]) and last["state"]=="STOPPED"
-                            state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() or external_stop else "PARTIAL" if result else "COMPLETED"
+                            state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() or external_stop or result==130 else "PARTIAL" if result else "COMPLETED"
                             outcomes.append((jid,state,export.get("status","-")))
                             jid=None
                             if state!="COMPLETED":
@@ -4524,8 +4610,24 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.query_one("#progress",ProgressBar).update(total=1,progress=1)
             self.query_one("#status",Static).update(detail)
             self.info(detail+(" / "+error if error else ""),"error" if error else "info")
+            if self.schedule_armed:
+                from oic_all_dim import schedule_available
+                if (not error and completed != total and
+                        (self.schedule_paused or
+                         (status == "STOPPED" and not schedule_available("collection")))):
+                    self.schedule_paused = True
+                    self.watch_collection_schedule()
+                else:
+                    # Completion, a manual stop or a real error must not spin.
+                    self.schedule_armed = False
+                    self.schedule_paused = False
+                    self.query_one("#stop", Button).disabled = not self.busy and self.active_run is None
 
-        def action_stop_collection(self) -> None:
+        def action_stop_collection(self, scheduled=False) -> None:
+            if not scheduled:
+                self.schedule_armed = False
+                self.schedule_paused = False
+                self.schedule_retry_phase = None
             self.collect_all_active=False
             if self.active_run is not None:
                 (self.active_run / "stop.flag").touch()
@@ -4533,6 +4635,9 @@ def launch_terminal_ui(args, return_app: bool = False):
                 self.query_one("#status", Static).update("STOPPING / Waiting for workers")
                 return
             if not self.busy:
+                if not scheduled:
+                    self.query_one("#stop", Button).disabled = True
+                    self.query_one("#status", Static).update("STOPPED")
                 return
 
             self.stop_event.set()
@@ -5931,6 +6036,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.call_after_refresh(self.advance_collect_all)
                 else:
                     self.collect_all_active=False
+                    self.schedule_armed=False
 
         def reload_member_summary(self) -> None:
             try:
@@ -6140,6 +6246,7 @@ def launch_terminal_ui(args, return_app: bool = False):
                     self.call_after_refresh(self.advance_collect_all)
                 else:
                     self.collect_all_active=False
+                    self.schedule_armed=False
             elif mode=="all" and status=="READY" and not self.stop_event.is_set():
                 self.action_prepare_all_dimensions(mode="members")
 
@@ -7782,7 +7889,7 @@ def latest_full_collection(db, catalogs):
     return None
 
 
-def select_collect_all_mode():
+def select_collect_all_mode(auto_resume=False):
     """Choose before launching AUTO AUTH or the existing Main Collector."""
     from oic_all_dim import OICDatabase, DB_PATH, process_alive, supervisor_lock
     from oic_all_dim_prepare import load_all_catalogs
@@ -7827,23 +7934,31 @@ def select_collect_all_mode():
         print("Active run: " + ", ".join(r["id"][:12] for r, _ in live))
     if coverage.get("planned"):
         print(f"Progress: {coverage['covered']:,}/{coverage['planned']:,} cells")
-    print("\n[1] RESUME LATEST COLLECTION\n[2] START NEW COLLECTION\n[0] EXIT")
-    default = "1" if latest or live or locked else "2"
-    while True:
-        choice = input(f"Select option [{default}]: ").strip() or default
-        if choice in ("0", "1", "2"):
-            break
+    if auto_resume:
+        choice = "1"
+        print("AUTO RESUME")
+    else:
+        print("\n[1] RESUME LATEST COLLECTION\n[2] START NEW COLLECTION\n[0] EXIT")
+        default = "1" if latest or live or locked else "2"
+        while True:
+            choice = input(f"Select option [{default}]: ").strip() or default
+            if choice in ("0", "1", "2"):
+                break
     if choice == "0":
         return None
 
     # Recheck after input: another collector may have started while waiting.
-    latest, live, locked, _, _ = inspect()
+    latest, live, locked, recent, coverage = inspect()
     if choice == "1":
         if live or locked:
             print("Collection or preparation already active. No new process started.")
             return None
         if not latest:
             print("No full collection plan. Choose START NEW COLLECTION first.")
+            return None
+        if (auto_resume and recent and recent["state"] == "COMPLETED"
+                and coverage.get("planned") and coverage.get("covered") == coverage["planned"]):
+            print("Latest full collection already completed.")
             return None
         return {"mode": "resume", "prep_id": latest["id"]}
 
@@ -7884,6 +7999,8 @@ def main() -> int:
 
     parser.add_argument("--collect-all", action="store_true",
                         help="Open Main Collector and automatically collect all available cubes")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume the latest full collection without the menu")
 
     parser.add_argument(
         "--job-designer",
@@ -7968,6 +8085,9 @@ def main() -> int:
             "--timeout and --retries must be positive"
         )
 
+    if args.resume and not args.collect_all:
+        parser.error("--resume requires --collect-all")
+
     if args.collect_all and (args.designer or args.job_designer or args.headless or args.test_only):
         parser.error("--collect-all requires the Main Collector")
 
@@ -7976,7 +8096,7 @@ def main() -> int:
 
     try:
         if args.collect_all:
-            args.collect_all_selection = select_collect_all_mode()
+            args.collect_all_selection = select_collect_all_mode(auto_resume=args.resume)
             if args.collect_all_selection is None:
                 return 0
         # Launch independent AUTO AUTH window only
@@ -7986,6 +8106,8 @@ def main() -> int:
         # Job Designer, Headless or Test Only modes.
 
         if not args.designer and not args.job_designer:
+            from oic_all_dim import schedule_config
+            schedule_config()
             launch_auto_auth()
 
         launch_terminal_ui(args)

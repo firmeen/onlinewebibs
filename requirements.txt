@@ -5,3 +5,5 @@ curl_cffi>=0.11,<1
 psutil>=6,<8
 selenium
 python-dotenv
+lxml>=5,<7
+XlsxWriter>=3.2,<4

@@ -6,7 +6,7 @@ OIC XMLA COLLECTOR
 Professional Terminal UI | Textual + Rich | Excel Only
 
 INSTALL:
-    python -m pip install -U requests textual rich
+    python -m pip install -U curl_cffi textual rich
 
 RUN TERMINAL UI:
     python oic_collector.py
@@ -51,6 +51,13 @@ No additional Python source files.
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# Ensure local project modules take priority.
+PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
 import argparse
 import base64
 import hashlib
@@ -61,6 +68,15 @@ import sys
 import threading
 import time
 import zipfile
+import uuid
+import subprocess
+import shutil
+
+from oic_query import (PROFILES as QUERY_PROFILES, SCHEMA_VERSION, load_catalog, discover_fields,
+                       validate_query, build_mdx as selected_mdx, query_hash,
+                        cube_status, cube_profile, cube_options, CUBE_TYPES,
+                        verify_field, catalog_verification_summary,
+                        export_verified_catalogs, load_web_catalog)
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -69,7 +85,8 @@ from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-import requests
+from curl_cffi import requests
+from curl_cffi.requests.exceptions import RequestException
 
 
 # ============================================================
@@ -118,99 +135,12 @@ USER_AGENT = (
 # INSURANCE PROFILES
 # ============================================================
 
+# Shared multi-cube profiles, including MR's unconfirmed YEAR.
 PROFILES = {
-    "AH": {
-        "name": "อุบัติเหตุและสุขภาพ",
-        "class": "AH",
-        "catalog": "PIVOT_202609_AH",
-        "cube": "AH_AGGREGATE_FY",
-        "column": "[VW PV AH AGGREGATE FY].[FY YEAR]",
-        "row1": "[DIM MAINSUB CLASS AH].[MAIN NAME TH]",
-        "row2": "[DIM MAINSUB CLASS AH].[SUB NAME TH]",
-        "measures": [
-            "ACT POLICY CNT",
-            "ACT PREMIUM AMT",
-            "EARNED",
-            "ACT SUM INS AMT",
-            "CLAIM CNT",
-            "INMTH CLM PAID",
-            "ATMTH CLM LI",
-        ],
-    },
-    "FI": {
-        "name": "ทรัพย์สิน",
-        "class": "FI",
-        "catalog": "PIVOT_202609_FI",
-        "cube": "FI_AGGREGATE_FY",
-        "column": "[VW PV FI AGGREGATE FY].[YEAR]",
-        "row1": "[DIM CT SUBCLASS FI].[GROUP DESC TH]",
-        "row2": None,
-        "measures": [
-            "ACT POLICY CNT",
-            "ACT PREMIUM AMT",
-            "EARNED PREMIUM",
-            "ACT SUM INS AMT",
-            "CLAIM CNT",
-            "SUM CLM PAID",
-            "SUM CLM OS",
-            "SUM CLM LI",
-        ],
-    },
-    "MR": {
-        "name": "ทางทะเลและขนส่ง",
-        "class": "MR",
-        "catalog": "PIVOT_202609_MR",
-        "cube": "MR_AGGREGATE_FY",
-        "column": "[VW PV MR AGGREGATE FY].[STATUS COMPANY PASS]",
-        "row1": "[DIM CT SUBCLASS MR].[SUBCLASS DESC TH]",
-        "row2": None,
-        "measures": [
-            "ACT POLICY CNT",
-            "ACT PREMIUM AMT",
-            "ACT SUM INS AMT",
-            "CLAIM CNT",
-            "CLAIM PAID",
-            "CLAIM OS",
-            "CLAIM LI",
-        ],
-    },
-    "MI": {
-        "name": "เบ็ดเตล็ด",
-        "class": "MI",
-        "catalog": "PIVOT_202609_MI",
-        "cube": "MI_AGGREGATE_FY",
-        "column": "[VW PV MI AGGREGATE FY].[FY YEAR]",
-        "row1": "[DIM MAINSUB CLASS].[MAIN NAME TH]",
-        "row2": "[DIM MAINSUB CLASS].[SUB NAME TH]",
-        "measures": [
-            "ACT POLICY CNT",
-            "ACT PREMIUM AMT",
-            "ACT SUM INS AMT",
-            "CLAIM CNT",
-            "CLM PAID",
-            "CLM OS",
-            "CLM LI",
-        ],
-    },
-    "MV": {
-        "name": "รถยนต์",
-        "class": "MO",
-        "catalog": "PIVOT_202609_MV",
-        "cube": "MV_AGGREGATE_FY",
-        "column": "[VW PV MV AGGREGATE FY].[YEAR]",
-        "row1": "[DIM CT SUBCLASS MV].[SUBCLASS DESC TH]",
-        "row2": None,
-        "measures": [
-            "ACT POLICY CNT",
-            "ACT PREMIUM AMT",
-            "EARNED PREMIUM",
-            "ACT SUM INS AMT",
-            "CLAIM CNT",
-            "CLAIM PAID",
-            "CLAIM OS",
-            "CLAIM LI",
-        ],
-    },
+    code: dict(name=p["name"], **{"class": p["cls"]}, catalog=p["catalog"],
+               cube=p["cube"], column=p["year"] or "[VW PV MR AGGREGATE FY].[STATUS COMPANY PASS]",
+               row1=p["row1"], row2=p["row2"], measures=p["measures"])
+    for code, p in QUERY_PROFILES.items()
 }
 
 
@@ -855,7 +785,7 @@ class OICClient:
 
         values = {}
 
-        for cookie in self.session.cookies:
+        for cookie in self.session.cookies.jar:
             domain = cookie.domain.lstrip(".")
 
             if domain == hostname:
@@ -928,7 +858,7 @@ class OICClient:
                 allow_redirects=False,
             )
 
-        except requests.RequestException as exc:
+        except RequestException as exc:
             raise OICAuthenticationError(
                 "GenToken network error: "
                 f"{type(exc).__name__}: {exc}"
@@ -1077,7 +1007,7 @@ class OICClient:
                     allow_redirects=False,
                 )
 
-            except requests.RequestException as exc:
+            except RequestException as exc:
                 if attempt >= self.retries:
                     raise RuntimeError(
                         f"{code}: Network error: {exc}"
@@ -2160,16 +2090,382 @@ def run_headless(args) -> int:
         return 1
 
 
+
+# ============================================================
+# APPLIED QUERY STORAGE — CANONICAL + LEGACY COMPATIBILITY
+# ============================================================
+# Historical local branches stored each entry in "config" and optionally
+# "plan". This branch stores "query" and "task_plan". Both are accepted,
+# but only the canonical format is written after backing up the original.
+
+from contextlib import contextmanager
+
+APPLIED_STORAGE_VERSION = 2
+
+
+@contextmanager
+def applied_list_write_lock(path: Path):
+    """Serialize Main App and Designer read/modify/write transactions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".write.lock")
+    with lock_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        acquired = False
+        start = time.monotonic()
+        try:
+            while not acquired:
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except (OSError, BlockingIOError):
+                    if time.monotonic() - start >= 10:
+                        raise TimeoutError("Applied Query List is busy; retry APPLY")
+                    time.sleep(0.08)
+            yield
+        finally:
+            if acquired:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _applied_query_number(value) -> int | None:
+    if not isinstance(value, str) or not re.fullmatch(r"Q[0-9]{3,}", value):
+        return None
+    return int(value[1:])
+
+
+def applied_query_identity(config: dict) -> str:
+    """Order-sensitive fingerprint; ignores worker count and run history."""
+    values = {
+        key: config.get(key, [] if key in ("x", "y", "measures", "filters") else None)
+        for key in ("code", "cube", "x", "y", "measures", "filters")
+    }
+    return json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def read_applied_queries(path: Path) -> tuple[dict, bool]:
+    """Read old 'config'/'plan' and current 'query'/'task_plan' schemas.
+
+    Never modify the file during reading. An invalid legacy record is
+    reported with its index rather than discarded or silently overwritten.
+    """
+    from oic_parallel_collector import build_selected_task_plan
+
+    try:
+        original = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {
+            "storage_version": APPLIED_STORAGE_VERSION,
+            "revision": uuid.uuid4().hex,
+            "next_query_sequence": 1,
+            "queries": [],
+        }, False
+
+    if isinstance(original, list):
+        raw_queries = original
+        document = {}
+    elif isinstance(original, dict):
+        document = original
+        raw_queries = document.get("queries")
+        if raw_queries is None and isinstance(document.get("query"), dict):
+            raw_queries = [document]
+        if not isinstance(raw_queries, list):
+            raise ValueError("Invalid applied_queries.json: expected a queries array")
+    else:
+        raise ValueError("Invalid applied_queries.json: expected an object or array")
+
+    reserved = set()
+    for raw_entry in raw_queries:
+        if not isinstance(raw_entry, dict):
+            continue
+        possible_query = raw_entry.get("query") or raw_entry.get("config")
+        if not isinstance(possible_query, dict):
+            possible_query = raw_entry
+        for candidate in (raw_entry.get("query_id"), possible_query.get("query_id")):
+            if _applied_query_number(candidate) is not None:
+                reserved.add(candidate)
+
+    stored_sequence = document.get(
+        "next_query_sequence", document.get("next_id", 1))
+    try:
+        sequence = max(1, int(stored_sequence))
+    except (TypeError, ValueError):
+        sequence = 1
+    sequence = max(sequence, (max(
+        (_applied_query_number(qid) for qid in reserved), default=0) or 0) + 1)
+
+    normalized = []
+    seen = set()
+    for index, raw_entry in enumerate(raw_queries, start=1):
+        if not isinstance(raw_entry, dict):
+            raise ValueError(f"Applied Query item #{index} is not an object")
+
+        query = raw_entry.get("query")
+        if not isinstance(query, dict):
+            query = raw_entry.get("config")
+        if not isinstance(query, dict) and all(
+            key in raw_entry for key in ("code", "cube", "x", "y", "measures")
+        ):
+            query = raw_entry
+        if not isinstance(query, dict):
+            raise ValueError(
+                f"Applied Query item #{index} has no query/config; "
+                "original file was not changed"
+            )
+
+        config = dict(query)
+        if "cube_type" not in config:
+            cube = str(config.get("cube") or "")
+            config["cube_type"] = next(
+                (kind for kind in ("UY", "AY") if cube.endswith("_" + kind)), "FY")
+
+        query_id = raw_entry.get("query_id") or config.get("query_id")
+        if _applied_query_number(query_id) is None or query_id in seen:
+            while f"Q{sequence:03d}" in reserved or f"Q{sequence:03d}" in seen:
+                sequence += 1
+            query_id = f"Q{sequence:03d}"
+            sequence += 1
+
+        config["query_id"] = query_id
+        try:
+            validate_query(config)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError(
+                f"Applied Query {query_id} (item #{index}) cannot be migrated: {exc}; "
+                "original file was not changed"
+            ) from exc
+
+        # Old plans have different allocation keys; always regenerate them
+        # from the actual validated query if stale or structurally different.
+        expected_plan = build_selected_task_plan(config)
+        plan = raw_entry.get("task_plan")
+        if (not isinstance(plan, dict) or
+                plan.get("query_hash") != expected_plan["query_hash"] or
+                plan.get("assignments") != expected_plan["assignments"]):
+            plan = expected_plan
+
+        normalized.append({
+            "query_id": query_id,
+            "query": config,
+            "task_plan": plan,
+            "applied_at": raw_entry.get("applied_at")
+            if isinstance(raw_entry.get("applied_at"), str)
+            else datetime.now(timezone.utc).isoformat(),
+        })
+        seen.add(query_id)
+
+    sequence = max(sequence, max(
+        (_applied_query_number(value) for value in seen), default=0) + 1)
+    revision = document.get("revision")
+    if not isinstance(revision, str) or not revision:
+        revision = uuid.uuid4().hex
+    result = {
+        "storage_version": APPLIED_STORAGE_VERSION,
+        "revision": revision,
+        "next_query_sequence": sequence,
+        "queries": normalized,
+    }
+    return result, result != original
+
+
+def save_applied_queries(path: Path, document: dict, *,
+                         backup_legacy: bool = False) -> None:
+    """Atomic replacement; first migration keeps the byte-for-byte old JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if backup_legacy and path.exists():
+        backup = path.with_name(
+            f"{path.stem}.backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}_"
+            f"{uuid.uuid4().hex[:8]}{path.suffix}")
+        shutil.copy2(path, backup)
+    payload = dict(document)
+    payload["storage_version"] = APPLIED_STORAGE_VERSION
+    payload["revision"] = uuid.uuid4().hex
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    document.update(payload)
+
+
+JOB_LIST_PATH = BASE_DIR / "output" / "applied_jobs.json"
+
+
+def read_applied_jobs(path=JOB_LIST_PATH):
+    from oic_all_dim_prepare import normalize_settings
+    try:
+        data=json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"storage_version":1,"revision":None,"next_job_sequence":1,"jobs":[]}
+    if not isinstance(data,dict) or data.get("storage_version")!=1 or not isinstance(data.get("jobs"),list):
+        raise ValueError("Invalid applied_jobs.json")
+    seen=set()
+    preparations=set()
+    for job in data["jobs"]:
+        jid=job["job_id"]
+        if not re.fullmatch(r"J[0-9]{3,}",jid) or jid in seen:
+            raise ValueError("Invalid or duplicate job ID")
+        seen.add(jid)
+        prep=job.get("preparation_id")
+        if prep and prep in preparations:
+            raise ValueError("Duplicate preparation reference")
+        if prep:
+            preparations.add(prep)
+        job["config"]=normalize_settings(job["config"])
+        if job["status"] not in ("PENDING","READY") or (job["status"]=="READY" and not job.get("preparation_id")):
+            raise ValueError(f"{jid}: invalid job status")
+    data["next_job_sequence"]=max(int(data.get("next_job_sequence",1)),max((int(j[1:])+1 for j in seen),default=1))
+    return data
+
+
+def save_applied_jobs(path,data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    data["storage_version"]=1
+    data["revision"]=uuid.uuid4().hex
+    temp=path.with_name(path.name+"."+uuid.uuid4().hex+".tmp")
+    try:
+        temp.write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+        os.replace(temp,path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def job_config_identity(config):
+    from oic_all_dim_prepare import normalize_settings
+    return json.dumps(normalize_settings(config),sort_keys=True,separators=(",",":"))
+
+
+def next_job_id(data):
+    jid=f"J{data['next_job_sequence']:03d}"
+    data["next_job_sequence"]+=1
+    return jid
+
+
+def legacy_plan_candidates(catalogs,jobs):
+    import sqlite3
+    from types import SimpleNamespace
+    from oic_all_dim_prepare import normalize_settings
+    from oic_all_dim import execution_plan_matches
+    path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+    if not path.is_file():
+        return []
+    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    conn.row_factory=sqlite3.Row
+    try:
+        used={j.get("preparation_id") for j in jobs}
+        result=[]
+        for row in conn.execute("SELECT * FROM oic_preparations WHERE status='READY' ORDER BY created_at DESC"):
+            pid=row["id"]
+            if pid in used or not execution_plan_matches(SimpleNamespace(conn=conn),row,catalogs):
+                continue
+            summary=json.loads(row["summary_json"])
+            config=normalize_settings(summary["plan_settings"])
+            config["scope"]=[k for k in catalogs if conn.execute(
+                "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(pid,k)).fetchone()]
+            result.append((pid,config,summary.get("job_id")))
+        return result
+    finally:
+        conn.close()
+
+
+def adopt_job_reference(data,prep,config,original_id=None):
+    if any(j.get("preparation_id")==prep or job_config_identity(j["config"])==job_config_identity(config)
+           for j in data["jobs"]):
+        raise ValueError("Plan or configuration already exists in job list")
+    now=datetime.now(timezone.utc).isoformat()
+    if original_id:
+        if not re.fullmatch(r"J[0-9]{3,}",original_id) or any(j["job_id"]==original_id for j in data["jobs"]):
+            raise ValueError("Original job ID conflicts with an existing job")
+        jid=original_id
+        data["next_job_sequence"]=max(data["next_job_sequence"],int(jid[1:])+1)
+    else:
+        jid=next_job_id(data)
+    data["jobs"].append(dict(job_id=jid,config=config,status="READY",preparation_id=prep,
+        created_at=now,updated_at=now,error=None))
+    return jid
+
+
+def job_has_failed(prep):
+    import sqlite3
+    path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+    if not prep or not path.is_file():
+        return False
+    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    try:
+        return bool(conn.execute("SELECT 1 FROM oic_requests WHERE prep=? AND status='FAILED' LIMIT 1",(prep,)).fetchone())
+    finally:
+        conn.close()
+
+
+def job_statuses(jobs):
+    import sqlite3
+    from oic_all_dim import process_alive
+    path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+    if not path.is_file():
+        return {}
+    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+    try:
+        result={}
+        for job in jobs:
+            prep=job.get("preparation_id")
+            if not prep:
+                continue
+            row=conn.execute("SELECT status,summary_json FROM oic_preparations WHERE id=?",(prep,)).fetchone()
+            if not row or row[0]!="READY":
+                result[job["job_id"]]="PLAN REQUIRED"
+                continue
+            counts=dict(conn.execute("SELECT status,count(*) FROM oic_requests WHERE prep=? GROUP BY status",(prep,)))
+            run=conn.execute("SELECT state,supervisor_pid,supervisor_created,auth_json FROM oic_runs WHERE prep=? ORDER BY created_at DESC LIMIT 1",(prep,)).fetchone()
+            if run and run[0] in ("RUNNING","STARTING","STOPPING"):
+                state=run[0] if process_alive(run[1],run[2]) else "RECOVERY REQUIRED"
+                auth=json.loads(run[3] or "{}").get("state")
+                if state=="RUNNING" and auth not in (None,"IDLE"):
+                    state=auth
+            elif any(counts.get(k) for k in ("PENDING","RETRY","RUNNING")):
+                state="STOPPED" if run else "READY"
+            elif any(counts.get(k) for k in ("FAILED","NEEDS_REPREPARE")):
+                state="PARTIAL"
+            else:
+                done=counts.get("COMMITTED",0)+counts.get("EMPTY",0)
+                export=json.loads(row[1] or "{}").get("excel_export",{})
+                root=path.parent/"excel"/prep[:12]
+                files=list(root.glob("*.xlsx"))
+                state="COMPLETED" if done and export.get("status")=="SAVED" and export.get("requests")==done and export.get("total_requests")==done and export.get("files",0)>0 and len(files)==export["files"] else "EXPORT REQUIRED" if done else "PLAN INCOMPLETE"
+            result[job["job_id"]]=state
+        return result
+    finally:
+        conn.close()
+
+
 # ============================================================
 # TERMINAL APPLICATION
 # ============================================================
 
-def launch_terminal_ui(args) -> None:
+def launch_terminal_ui(args, return_app: bool = False):
     try:
         from rich.markup import escape as rich_escape
         from rich.text import Text
 
         from textual import work
+        from textual.binding import Binding
+        from textual.css.query import NoMatches
         from textual.app import App, ComposeResult
         from textual.containers import Horizontal, Vertical
         from textual.widgets import (
@@ -2183,13 +2479,333 @@ def launch_terminal_ui(args) -> None:
             ProgressBar,
             RichLog,
             Static,
+            Select,
+            Tree,
+            OptionList,
         )
 
     except ImportError as exc:
         raise RuntimeError(
             "Install dependencies: "
-            "python -m pip install -U requests textual rich"
+            "python -m pip install -U curl_cffi textual rich"
         ) from exc
+
+    class CredentialInput(Input):
+        BINDINGS = [Binding("ctrl+a","select_all","Select all",show=False,priority=True)]
+
+        def action_select_all(self):
+            self.selection = type(self.selection)(0,len(self.value))
+
+
+    # Presentation only: keep cube codes, configuration and operation handlers unchanged.
+    year_labels={"FY":"ปีบัญชี","UY":"ปีรับประกัน","AY":"ปีอุบัติเหตุ"}
+    category_labels={code:profile["name"] for code,profile in QUERY_PROFILES.items()}
+    button_style="""
+        Button { height: 3; min-width: 6; background: #202C36; color: #DCE5EC;
+                 border: solid #344551; padding: 0 1; }
+        Button:hover { background: #2C3944; border: solid #526777; }
+        Button:focus { border: solid #8DC6DD; color: #FFFFFF; text-style: none; }
+        Button.-success { background: #315D73; color: #FFFFFF; border: solid #527E95; }
+        Button.-success:hover { background: #386C84; }
+        Button.-error { background: #4A3038; color: #F0C8CC; border: solid #76505A; }
+        Button.-error:hover { background: #603B44; }
+        Button.-success:focus, Button.-error:focus { border: solid #8DC6DD; }
+        Button:disabled { opacity: 0.5; }
+        Input { background: #141E27; color: #DCE5EC; border: solid #30404D; }
+        Input:focus { border: solid #8DC6DD; }
+        OptionList { background: #141E27; color: #DCE5EC; }
+        OptionList > .option-list--option-highlighted { background: #203B4C; color: #DCE5EC; }
+    """
+
+    def apply_ui_layout(app,width,height):
+        # Width and height are terminal cells, not pixels or font size.
+        mode="compact" if width<100 or height<28 else "standard" if width<140 or height<40 else "expanded"
+        narrow=width<100
+        layout=(mode,narrow)
+        if getattr(app,"_ui_layout",None)==layout:
+            return False
+        app._ui_layout=layout
+        for key in ("compact","standard","expanded"):
+            app.screen.set_class(mode==key,key+"_layout")
+        app.screen.set_class(narrow,"narrow_layout")
+        return True
+
+    def cube_caption(cube):
+        code,kind=cube.split("/",1)
+        return category_labels.get(code,code)+" / "+year_labels.get(kind,kind)
+
+    class OICJobDesigner(App):
+        TITLE="OIC | Job Designer"
+        CSS=button_style+"""
+        Screen { background: #0D141B; color: #DCE5EC; }
+        Header, Footer { background: #141E27; }
+        #job_workspace { padding: 0 1; height: 1fr; overflow-y: auto; align: center top; }
+        #job_content { width: 1fr; max-width: 150; height: auto; }
+        #job_title { height: 2; color: #DCE5EC; text-style: bold; }
+        .job_section { height: auto; border-top: solid #30404D; padding: 0 1; margin-top: 1; }
+        .job_heading { height: 1; color: #9AB4C4; text-style: bold; }
+        .job_row { height: 3; }
+        .job_row Label { width: 1fr; height: 3; content-align: left middle; }
+        .job_row Input { width: 1fr; height: 3; background: #141E27; }
+        #job_config { layout: grid; grid-size: 3; grid-rows: 4; grid-gutter: 0 1; height: 8; }
+        .job_config_field { height: 4; }
+        .job_config_field Label { height: 1; color: #aebdc6; }
+        .job_config_field Input { height: 3; background: #141E27; }
+        .expanded_layout #job_config { grid-size: 5; height: 4; }
+        .narrow_layout #job_config { grid-size: 2; grid-rows: 5; height: 15; }
+        .narrow_layout .job_config_field { height: 5; }
+        .narrow_layout .job_config_field Label { height: 2; }
+        .job_row Button { width: 1fr; min-width: 4; margin-right: 1; }
+        #scope_toolbar { height: 3; align: right middle; }
+        #scope_toolbar Button { width: 14; margin-left: 1; }
+        #scope_matrix { height: auto; min-height: 18; overflow-x: auto; }
+        .scope_row { min-width: 72; }
+        .scope_row Button { margin-right: 1; border: solid #30404D; }
+        .scope_row .scope_category { width: 2fr; }
+        .scope_row Button.scope_header { background: #141E27; color: #A8C0D0; }
+        .scope_row Button.scope_header:hover { background: #2C3944; }
+        .scope_row Button.scope_on { background: #203B4C; color: #B9DCEB; border: solid #527E95; }
+        .scope_row Button.scope_on:hover { background: #29485A; }
+        .scope_row Button.scope_missing { color: #DFBF86; }
+        .scope_row Button:disabled { background: #151D24; color: #8295A5; }
+        .scope_row Button:focus { border: solid #8DC6DD; }
+        #scope_hint, #job_designer_summary, #job_designer_error, #job_measures { height: auto; color: #A8C0D0; }
+        #job_designer_error { color: #ed9898; }
+        #job_actions { height: 4; margin-top: 1; border-top: solid #30404D; align: left middle; }
+        #jc_reset, #jc_cancel { width: 12; }
+        #jc_apply { width: 16; margin-left: 1; }
+        #job_action_spacer { width: 1fr; }
+        #jc_legacy { width: 1fr; }
+        #jc_adopt { width: 16; }
+        .compact_layout .job_section { margin-top: 0; }
+        .narrow_layout #jc_reset, .narrow_layout #jc_cancel { width: 10; }
+        .narrow_layout #jc_apply { width: 12; }
+        .compact_layout #job_workspace { padding: 0; }
+        .narrow_layout .scope_row Button { margin-right: 0; padding: 0; min-width: 4; }
+        .narrow_layout .scope_row .scope_category { width: 2fr; }
+        """
+        def __init__(self):
+            super().__init__()
+            from oic_all_dim_prepare import load_all_catalogs,plan_settings
+            self.path=Path(args.jobs_file).resolve()
+            self.edit_id=args.edit_job
+            self.catalogs=load_all_catalogs()
+            self.available=[k for k,(p,c,f) in self.catalogs.items()
+                            if p["availability"]=="AVAILABLE"]
+            self.defaults=plan_settings()
+            self.document=read_applied_jobs(self.path)
+            self.original=next((j for j in self.document["jobs"] if j["job_id"]==self.edit_id),None)
+            if self.edit_id and not self.original:
+                raise ValueError("Job no longer exists")
+            self.initial=self.original["config"] if self.original else self.defaults
+            self.legacy=legacy_plan_candidates(self.catalogs,self.document["jobs"]) if not self.edit_id else []
+            self.scope_selection=set()
+
+        def compose(self):
+            yield Header()
+            with Vertical(id="job_workspace"):
+                with Vertical(id="job_content"):
+                    yield Static("OIC / JOB DESIGNER  |  "+(self.edit_id or "NEW JOB"),id="job_title",markup=False)
+                    with Vertical(classes="job_section"):
+                        yield Static("01 / REQUEST CONFIGURATION",classes="job_heading")
+                        with Vertical(id="job_config"):
+                            for key,label in (("workers","Workers"),("years_per_request","Years per Request"),
+                                              ("members_per_request","Members per Request"),("timeout","Timeout (s)"),("delay","Delay (s)")):
+                                with Vertical(classes="job_config_field"):
+                                    yield Label(label)
+                                    yield Input(str(self.initial[key]),id="jc_"+key)
+                        yield Static("Measures: All executable",id="job_measures")
+                    with Vertical(classes="job_section"):
+                        yield Static("02 / COLLECTION SCOPE",classes="job_heading")
+                        with Horizontal(id="scope_toolbar"):
+                            yield Button("SELECT ALL",id="jc_all")
+                            yield Button("CLEAR",id="jc_clear")
+                        with Vertical(id="scope_matrix"):
+                            with Horizontal(classes="job_row scope_row"):
+                                yield Label("Insurance Type",classes="scope_category")
+                                for kind in CUBE_TYPES:
+                                    yield Button(year_labels[kind],id="jc_col_"+kind,classes="scope_header")
+                            for code in category_labels:
+                                with Horizontal(classes="job_row scope_row"):
+                                    yield Button(category_labels[code],id="jc_row_"+code,classes="scope_category scope_header")
+                                    for kind in CUBE_TYPES:
+                                        cube=f"{code}/{kind}"
+                                        p,c,f=self.catalogs.get(cube,({}, {}, []))
+                                        missing=cube in self.available and not (c.get("web_scope_ready") and f)
+                                        label="SELECT" if cube in self.available else "UNAVAILABLE" if p.get("availability")=="NOT_AVAILABLE" else "UNKNOWN"
+                                        yield Button(label,id="jc_cube_"+code+"_"+kind,disabled=cube not in self.available,
+                                                     classes="scope_missing" if missing else "")
+                        yield Static("Select individual cubes, rows or columns. | * Catalog required",id="scope_hint")
+                    with Vertical(classes="job_section"):
+                        yield Static("03 / CONFIGURATION SUMMARY",classes="job_heading")
+                        yield Static("",id="job_designer_summary",markup=False)
+                        yield Static("",id="job_designer_error",markup=False)
+                        if self.legacy:
+                            with Horizontal(classes="job_row"):
+                                yield Select([(f"Plan {i} | Workers {c['workers']} | Members per Request {c['members_per_request']} | Cubes {len(c['scope'])}",pid)
+                                              for i,(pid,c,_) in enumerate(self.legacy,1)],
+                                             prompt="Select saved plan",id="jc_legacy")
+                                yield Button("ADOPT PLAN",id="jc_adopt")
+                    with Horizontal(id="job_actions"):
+                        yield Button("RESET",id="jc_reset")
+                        yield Static("",id="job_action_spacer")
+                        yield Button("CANCEL",id="jc_cancel")
+                        yield Button("APPLY",id="jc_apply",variant="success")
+            yield Footer()
+
+        def on_mount(self):
+            apply_ui_layout(self,self.size.width,self.size.height)
+            self.set_scope(self.initial.get("scope") or self.available)
+            missing=set(self.initial.get("scope") or ())-set(self.available)
+            if missing:
+                self.query_one("#job_designer_error",Static).update("Saved scope unavailable: "+", ".join(cube_caption(k) for k in sorted(missing)))
+
+        def on_resize(self,event):
+            if self.is_mounted:
+                apply_ui_layout(self,event.size.width,event.size.height)
+
+        def cube_widget(self,cube):
+            return self.query_one("#jc_cube_"+cube.replace("/","_"),Button)
+
+        def selected_scope(self):
+            return [cube for cube in self.available if cube in self.scope_selection]
+
+        def set_scope(self,scope):
+            self.scope_selection=set(scope)&set(self.available)
+            for cube in self.available:
+                widget=self.cube_widget(cube)
+                selected=cube in self.scope_selection
+                widget.set_class(selected,"scope_on")
+                p,c,f=self.catalogs[cube]
+                missing=not (c.get("web_scope_ready") and f)
+                widget.set_class(missing,"scope_missing")
+                widget.label=("✓ SELECTED" if selected else "SELECT")+(" *" if missing else "")
+            for prefix,groups in (("jc_row_",category_labels),("jc_col_",year_labels)):
+                for group,label in groups.items():
+                    keys={k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group)}
+                    widget=self.query_one("#"+prefix+group,Button)
+                    widget.disabled=not keys
+                    selected=keys & self.scope_selection
+                    # Aggregate selection is indicated by a symbol, not a colored header.
+                    marker="✓ " if keys and selected==keys else "− " if selected else "○ "
+                    widget.label=marker+label if keys else label
+            self.update_summary()
+
+        def toggle_scope(self,keys):
+            keys=set(keys)&set(self.available)
+            if not keys:
+                return
+            self.set_scope(self.scope_selection-keys if keys<=self.scope_selection else self.scope_selection|keys)
+
+        def build_config(self):
+            from oic_all_dim_prepare import plan_settings
+            read=lambda k:self.query_one("#jc_"+k,Input).value
+            return plan_settings(int(read("workers")),int(read("years_per_request")),
+                int(read("members_per_request")),int(read("timeout")),float(read("delay")),self.selected_scope())
+
+        def update_summary(self):
+            if not self.is_mounted:
+                return
+            scope=self.selected_scope()
+            try:
+                c=self.build_config()
+                label=(f"Workers: {c['workers']} | Years per Request: {c['years_per_request']} | Members per Request: {c['members_per_request']}\n"
+                       f"Timeout: {c['timeout']}s | Delay: {c['delay']}s")
+                valid=True
+            except (ValueError,OverflowError):
+                label="Check configuration and select at least one cube."
+                valid=False
+            missing=sum(not (self.catalogs[k][1].get("web_scope_ready") and self.catalogs[k][2]) for k in scope)
+            self.query_one("#job_designer_summary",Static).update(
+                f"{label}\nSelected Cubes: {len(scope)}/{len(self.available)} | Unavailable or Unknown: {15-len(self.available)} | Catalog required: {missing}")
+            self.query_one("#jc_apply",Button).disabled=not valid
+
+        def on_input_changed(self,event):
+            self.update_summary()
+
+        def apply_job(self):
+            from oic_all_dim import supervisor_lock
+            try:
+                config=self.build_config()
+                with supervisor_lock(), applied_list_write_lock(self.path):
+                    data=read_applied_jobs(self.path)
+                    old=next((j for j in data["jobs"] if j["job_id"]==self.edit_id),None)
+                    if self.edit_id and (not old or old!=self.original):
+                        raise ValueError("Job changed; reopen designer")
+                    if old and old.get("preparation_id") and set(old["config"].get("scope") or self.available)!=set(config["scope"]) and old["status"]=="READY":
+                        raise ValueError("Prepared job scope cannot change; create a new job")
+                    if any(j["job_id"]!=self.edit_id and job_config_identity(j["config"])==job_config_identity(config) for j in data["jobs"]):
+                        raise ValueError("Duplicate job configuration")
+                    overlap=[j["job_id"] for j in data["jobs"] if j["job_id"]!=self.edit_id
+                             and set(j["config"].get("scope") or self.available)&set(config["scope"])]
+                    confirmation=(data["revision"],job_config_identity(config))
+                    if overlap and (not old or old["config"]!=config) and getattr(self,"overlap_confirmation",None)!=confirmation:
+                        self.overlap_confirmation=confirmation
+                        self.query_one("#job_designer_error",Static).update(
+                            "Scope overlaps "+", ".join(overlap)+". A new job may collect duplicate data. Press APPLY again to confirm.")
+                        return
+                    now=datetime.now(timezone.utc).isoformat()
+                    if old:
+                        if old["config"]==config and not job_has_failed(old.get("preparation_id")):
+                            self.exit()
+                            return
+                        old.update(config=config,status="PENDING",updated_at=now,error=None)
+                    else:
+                        data["jobs"].append(dict(job_id=next_job_id(data),config=config,status="PENDING",
+                            preparation_id=None,created_at=now,updated_at=now,error=None))
+                    save_applied_jobs(self.path,data)
+                self.exit()
+            except Exception as exc:
+                self.show_job_error(exc)
+
+        def show_job_error(self,exc):
+            # Preserve diagnostic detail in the developer log, not the UI.
+            known=("Job changed; reopen designer",
+                   "Prepared job scope cannot change; create a new job",
+                   "Duplicate job configuration",
+                   "Select an available saved preparation")
+            self.log.error(f"{type(exc).__name__}: {exc}")
+            message=str(exc) if str(exc) in known else "Unable to save or adopt the plan. Check configuration and active operations."
+            self.query_one("#job_designer_error",Static).update(message)
+
+        def adopt_plan(self):
+            from oic_all_dim import supervisor_lock
+            try:
+                pid=self.query_one("#jc_legacy",Select).value
+                with supervisor_lock(),applied_list_write_lock(self.path):
+                    data=read_applied_jobs(self.path)
+                    candidates={pid:(config,jid) for pid,config,jid in legacy_plan_candidates(self.catalogs,data["jobs"])}
+                    if pid not in candidates:
+                        raise ValueError("Select an available saved preparation")
+                    adopt_job_reference(data,pid,*candidates[pid])
+                    save_applied_jobs(self.path,data)
+                self.exit()
+            except Exception as exc:
+                self.show_job_error(exc)
+
+        def on_button_pressed(self,event):
+            key=event.button.id or ""
+            if key.startswith("jc_cube_"):
+                self.toggle_scope([key.removeprefix("jc_cube_").replace("_","/")])
+            elif key.startswith("jc_row_") or key.startswith("jc_col_"):
+                group=key.rsplit("_",1)[-1]
+                self.toggle_scope(k for k in self.available if k.startswith(group+"/") or k.endswith("/"+group))
+            elif key=="jc_adopt":
+                self.adopt_plan()
+            elif key=="jc_apply":
+                self.apply_job()
+            elif key=="jc_cancel":
+                self.exit()
+            elif key=="jc_all":
+                self.set_scope(self.available)
+            elif key=="jc_clear":
+                self.set_scope([])
+            elif key=="jc_reset":
+                for name in ("workers","years_per_request","members_per_request","timeout","delay"):
+                    self.query_one("#jc_"+name,Input).value=str(self.defaults[name])
+                self.query_one("#job_designer_error",Static).update("")
+                self.set_scope(self.available)
+
 
     class OICApp(App):
         TITLE = "OIC XMLA Collector"
@@ -2197,270 +2813,102 @@ def launch_terminal_ui(args) -> None:
 
         BINDINGS = [
             ("ctrl+r", "reload_config", "Reload"),
-            ("ctrl+t", "test_api", "Test"),
             ("ctrl+d", "start_collection", "Collect"),
             ("ctrl+s", "stop_collection", "Stop"),
             ("ctrl+o", "open_output", "Output"),
             ("ctrl+q", "quit", "Quit"),
+            Binding("a", "field_to_x", "X Axis", show=False),
+            Binding("s", "field_to_y", "Y Axis", show=False),
         ]
 
-        CSS = """
-        Screen {
-            background: #0d141b;
-            color: #dce5e9;
+        CSS = button_style+"""
+        Screen { background: #0D141B; color: #DCE5EC; }
+        Header, Footer { background: #141E27; color: #DCE5EC; }
+        #workspace { height: 1fr; padding: 0 1; overflow-y: auto; }
+        #brand_row { height: 3; margin-top: 1; background: #141E27; }
+        #brand { width: 1fr; height: 3; padding: 0 1; border-left: thick #5B9DB8;
+                 content-align: left middle; text-style: bold; color: #DCE5EC; }
+        #brand_row Button { width: auto; margin-left: 1; }
+        #auth_row { height: 8; margin-top: 1; }
+        .auth_panel { width: 1fr; height: 1fr; padding: 0 1;
+                      background: #141E27; border: solid #30404D; }
+        #auth_row .auth_panel { margin-right: 1; }
+        #auth_row #auth_action { margin-right: 0; }
+        .auth_heading, .section_title { height: 1; color: #9AB4C4; text-style: bold; }
+        .auth_content { height: auto; color: #d5e1e6; }
+        #auto_auth { width: 16; }
+        #settings_panel { display: none; height: auto; margin-top: 1; padding: 0 1 1 1;
+                          border: solid #30404D; background: #141E27; }
+        #auth_details { height: auto; color: #aebdc6; }
+        #credentials { height: 5; }
+        .credential_group { width: 1fr; margin-right: 1; }
+        .input_label { height: 1; color: #96a8b4; text-style: bold; }
+        .input_hint { height: auto; color: #8599a5; }
+        Input { height: 3; background: #141E27; color: #e5ebed; border: tall #30404D; }
+        Input:focus { border: tall #8DC6DD; }
+        .credential_editor { height: 3; }
+        .credential_editor Input { width: 1fr; }
+        .credential_editor Button { width: 8; min-width: 7; }
+        #config_row { height: 4; }
+        #output_group, #category_group { width: 1fr; }
+        #output_group { margin-right: 1; }
+        #cube_select { width: 1fr; }
+        #categories, #catalog_panel, #summary { display: none; }
+        .actions { height: 3; }
+        .actions Button { width: 1fr; margin-right: 1; }
+        .section { height: auto; margin-top: 1; padding: 0 1 1 1;
+                   border: solid #30404D; background: #101920; }
+        #data_summary { height: auto; }
+        #catalog_status, #member_status { width: 1fr; height: auto; padding: 0 1; color: #aebdc6; }
+        #catalog_status { border-right: solid #30404D; }
+        .narrow_layout #data_summary { layout: vertical; height: auto; }
+        .narrow_layout #catalog_status { border-right: none; }
+        .narrow_layout #catalog_status, .narrow_layout #member_status { width: 1fr; padding: 0; }
+        #cube_matrix { height: auto; color: #DCE5EC; }
+        #job_header { height: 3; align: left middle; }
+        #job_header .section_title { width: 1fr; }
+        #job_header Button { width: auto; margin-left: 1; }
+        #job_lists { height: 8; min-height: 5; }
+        .expanded_layout #job_lists { height: 10; }
+        .compact_layout #job_lists { height: 6; }
+        #applied_panel, #pending_panel { width: 1fr; height: 1fr; border: solid #30404D;
+                                        background: #141E27; padding: 0 1; }
+        #applied_panel { margin-right: 1; }
+        #applied_title, #pending_job_title { height: 1; color: #9AB4C4; text-style: bold; }
+        #applied_query_list, #pending_job_list { height: 1fr; overflow-y: auto; }
+        #selected_query_summary { height: auto; color: #9fb0ba; }
+        #execution_actions, #selection_actions { height: 3; }
+        #execution_actions Button, #selection_actions Button { width: 1fr; margin-right: 1; }
+        #force_stop { display: none; }
+        #progress_panel { height: auto; padding: 0 1; }
+        #monitor_body { height: auto; align: left middle; }
+        #monitor_info { width: 1fr; height: auto; }
+        #status { height: auto; min-height: 1; color: #c7d3da; }
+        #collection_metrics { height: auto; color: #91d1e3; }
+        #progress { width: 1fr; height: 1; }
+        #progress Bar { width: 1fr; }
+        #monitor_actions { width: auto; height: 3; align: right middle; }
+        #monitor_actions Button { width: 14; margin-left: 1; }
+        .operation_idle #collection_metrics, .operation_idle #progress { display: none; }
+        .compact_layout .section { margin-top: 0; padding: 0 1; }
+        .compact_layout #activity_panel { min-height: 4; }
+        .narrow_layout #auth_row, .narrow_layout #job_lists,
+        .narrow_layout #credentials, .narrow_layout #config_row { layout: vertical; height: auto; }
+        .narrow_layout .auth_panel { width: 1fr; height: auto; min-height: 5; margin-right: 0; }
+        .narrow_layout #auth_action { height: auto; }
+        .narrow_layout #applied_panel, .narrow_layout #pending_panel { width: 1fr; height: 7; margin-right: 0; }
+        .narrow_layout .credential_group, .narrow_layout #output_group, .narrow_layout #category_group { height: 4; width: 1fr; }
+        .narrow_layout .actions, .narrow_layout #execution_actions, .narrow_layout #selection_actions {
+            layout: grid; grid-size: 2; grid-rows: 3; grid-gutter: 0 1; height: 6;
         }
-
-        Header {
-            background: #17232e;
-            color: #dce5e9;
-        }
-
-        Footer {
-            background: #17232e;
-            color: #9fb0ba;
-        }
-
-        #workspace {
-            height: 1fr;
-            padding: 0 2 1 2;
-        }
-
-        #brand {
-            height: 3;
-            margin-top: 1;
-            padding: 0 2;
-            background: #17232e;
-            border-left: thick #ac9b79;
-            color: #e9e7df;
-            content-align: left middle;
-            text-style: bold;
-        }
-
-        /* AUTHENTICATION STATUS */
-
-        #auth_row {
-            height: 8;
-            margin-top: 1;
-        }
-
-        .auth_panel {
-            width: 1fr;
-            margin-right: 1;
-            padding: 0 2;
-            background: #16232e;
-            border: solid #304352;
-        }
-
-        .auth_heading {
-            height: 1;
-            color: #c9b996;
-            text-style: bold;
-        }
-
-        .auth_content {
-            height: 1fr;
-            color: #d5e1e6;
-        }
-
-        /* CREDENTIALS */
-
-        #credentials {
-            height: 6;
-            margin-top: 1;
-        }
-
-        .credential_group {
-            width: 1fr;
-            margin-right: 1;
-        }
-
-        .input_label {
-            height: 1;
-            padding-left: 1;
-            color: #96a8b4;
-            text-style: bold;
-        }
-
-        .input_hint {
-            height: 1;
-            padding-left: 1;
-            color: #8599a5;
-        }
-
-        Input {
-            height: 3;
-            background: #16232e;
-            color: #e5ebed;
-            border: tall #304352;
-        }
-
-        Input:focus {
-            border: tall #ac9b79;
-        }
-
-        /* ACTIONS */
-
-        #toolbar {
-            height: 3;
-            margin-top: 1;
-            align: left middle;
-        }
-
-        #toolbar Button {
-            height: 3;
-            margin-right: 1;
-            text-style: bold;
-        }
-
-        Button {
-            background: #2c4c5d;
-            color: #e6ebed;
-        }
-
-        Button:hover {
-            background: #375c6c;
-        }
-
-        Button:focus {
-            background: #416778;
-            color: #ffffff;
-        }
-
-        Button:disabled {
-            opacity: 0.45;
-        }
-
-        #check {
-            background: #365569;
-        }
-
-        #start {
-            background: #23685f;
-        }
-
-        #stop {
-            background: #633d40;
-        }
-
-        /* CONFIGURATION */
-
-        #config_row {
-            height: 5;
-            margin-top: 1;
-        }
-
-        #output_group {
-            width: 1fr;
-            margin-right: 2;
-        }
-
-        #category_group {
-            width: 2fr;
-        }
-
-        #categories {
-            height: 3;
-            align: left middle;
-        }
-
-        #categories Checkbox {
-            width: 1fr;
-            margin-right: 1;
-            color: #dce6e9;
-        }
-
-        /* SUMMARY */
-
-        #summary {
-            height: 3;
-            margin-top: 1;
-            padding: 0 2;
-            background: #17232e;
-            border: solid #293c49;
-            color: #d7e0e4;
-            content-align: left middle;
-        }
-
-        /* DATA CATALOG */
-
-        #catalog_panel {
-            height: 1fr;
-            min-height: 9;
-            margin-top: 1;
-            background: #111c25;
-            border: solid #293c49;
-        }
-
-        #catalog_title {
-            height: 2;
-            padding: 0 1;
-            background: #17232e;
-            color: #c9b996;
-            content-align: left middle;
-            text-style: bold;
-        }
-
-        #table {
-            height: 1fr;
-            background: #111c25;
-        }
-
-        DataTable > .datatable--header {
-            background: #20303d;
-            color: #e4edf1;
-            text-style: bold;
-        }
-
-        DataTable > .datatable--cursor {
-            background: #345265;
-            color: #ffffff;
-        }
-
-        DataTable > .datatable--odd-row {
-            background: #15232e;
-        }
-
-        /* PROGRESS */
-
-        #progress_panel {
-            height: 4;
-            margin-top: 1;
-            padding: 0 1;
-            border: solid #293c49;
-            background: #101a22;
-        }
-
-        #status {
-            height: 1;
-            color: #c7d3da;
-        }
-
-        #progress {
-            height: 2;
-        }
-
-        /* LOG */
-
-        #activity_panel {
-            height: 8;
-            margin-top: 1;
-            border: solid #293c49;
-            background: #101a22;
-        }
-
-        #activity_title {
-            height: 1;
-            padding-left: 1;
-            background: #17232e;
-            color: #c9b996;
-            text-style: bold;
-        }
-
-        #activity {
-            height: 1fr;
-            padding: 0 1;
-            background: #101a22;
-        }
+        .narrow_layout .actions Button, .narrow_layout #execution_actions Button,
+        .narrow_layout #selection_actions Button { margin-right: 0; }
+        .narrow_layout #monitor_actions Button { width: 12; }
+        .narrow_layout #monitor_body { layout: vertical; height: auto; }
+        .narrow_layout #monitor_actions { width: 1fr; }
+        #activity_panel { height: 1fr; min-height: 6; margin-top: 1; border: solid #30404D; background: #101920; }
+        #activity_title { height: 1; padding-left: 1; background: #141E27; color: #9AB4C4; text-style: bold; }
+        #activity { height: 1fr; padding: 0 1; background: #101920; }
         """
 
         # ====================================================
@@ -2471,6 +2919,31 @@ def launch_terminal_ui(args) -> None:
             super().__init__()
 
             self.config = {}
+            self.selected_code = "MV"
+            self.catalog_snapshot = {}
+            self.member_inventory = {"prep": None, "cubes": {}}
+            self.prepare_running = False
+            self.field_catalog = {}
+            self.selected_field = None
+            self.field_rows = {}
+            self.axis_x = []
+            self.axis_y = []
+            self.selected_measures = []
+            self.active_run = None
+            self.last_run_path = None
+            self.applied_config = None
+            self.applied_queries = []
+            self.applied_jobs = []
+            self.job_revision = None
+            self.job_states = {}
+            self.active_job_id = None
+            self.active_selection_id = None
+            self.selection_revision = None
+            self.batch_process = None
+            self.query_states = {}
+            self.force_confirm_until = 0
+            self.catalog_running = False
+            self.catalog_statuses = {}
 
             self.busy = False
             self.stop_event = threading.Event()
@@ -2483,6 +2956,9 @@ def launch_terminal_ui(args) -> None:
 
             self.auth_sequence = 0
             self.auth_timer = None
+            self.auth_check_running = False
+            self.auth_operation = "IDLE"
+            self.prepare_unresolved = 0
 
             self.last_cookie_value = ""
             self.last_token_value = ""
@@ -2508,236 +2984,131 @@ def launch_terminal_ui(args) -> None:
         # ====================================================
 
         def compose(self) -> ComposeResult:
-            yield Header(
-                show_clock=True
-            )
-
+            yield Header(show_clock=True)
             with Vertical(id="workspace"):
-
-                yield Static(
-                    "OIC  /  XMLA COLLECTOR"
-                    "                                  "
-                    "INSURANCE INTELLIGENCE WORKSPACE",
-                    id="brand",
-                )
-
-                # AUTH STATUS
-
+                with Horizontal(id="brand_row"):
+                    yield Static("OIC / XMLA COLLECTOR  |  INSURANCE INTELLIGENCE WORKSPACE",id="brand")
+                    yield Button("SETTINGS",id="settings")
+                    yield Button("OUTPUT",id="open")
                 with Horizontal(id="auth_row"):
+                    with Vertical(classes="auth_panel"):
+                        yield Static("01 / BEARER JWT",classes="auth_heading")
+                        yield Static("Loading...",id="jwt_status",classes="auth_content")
+                    with Vertical(classes="auth_panel"):
+                        yield Static("COOKIE SESSION",classes="auth_heading")
+                        yield Static("Loading...",id="cookie_status",classes="auth_content")
+                    with Vertical(id="auth_action",classes="auth_panel"):
+                        yield Static("AUTHENTICATION",classes="auth_heading")
+                        yield Static("IDLE",id="auth_runtime",classes="auth_content")
+                        yield Button("AUTO AUTH",id="auto_auth",variant="success")
 
-                    with Vertical(
-                        classes="auth_panel"
-                    ):
-                        yield Static(
-                            "BEARER JWT  /  LIVE INSPECTOR",
-                            classes="auth_heading",
-                        )
+                # Original inputs remain mounted for the authentication/config callbacks.
+                with Vertical(id="settings_panel"):
+                    yield Static("SETTINGS / CREDENTIALS & ADVANCED OPERATIONS",classes="section_title")
+                    yield Static("",id="auth_details",markup=False)
+                    with Horizontal(id="credentials"):
+                        for name,label in (("token","OIC_BEARER_TOKEN"),("cookie","OIC_COOKIE")):
+                            with Vertical(classes="credential_group"):
+                                yield Label(label,classes="input_label")
+                                with Horizontal(classes="credential_editor"):
+                                    yield CredentialInput(placeholder="Paste "+label,password=True,id=name)
+                                    yield Button("SHOW",id="show_"+name)
+                                    yield Button("CLEAR",id="clear_"+name)
+                    with Horizontal(id="config_row"):
+                        with Vertical(id="output_group"):
+                            yield Label("CUSTOM QUERY OUTPUT DIRECTORY",classes="input_label")
+                            yield Input(value="output",id="output")
+                        with Vertical(id="category_group"):
+                            yield Label("LEGACY INSURANCE CATEGORY",classes="input_label")
+                            yield Select([(code+" — "+p["name"],code) for code,p in PROFILES.items()],
+                                         value="MV",allow_blank=False,id="cube_select")
+                            with Horizontal(id="categories"):
+                                for code in PROFILES:
+                                    yield Checkbox(code,value=code in args.codes,id=f"code_{code}")
+                    with Horizontal(classes="actions"):
+                        yield Button("RELOAD .ENV",id="reload")
+                        yield Button("SAVE .ENV",id="save")
+                        yield Button("QUERY OUTPUT",id="open_query_output")
+                        yield Button("REFRESH ALL",id="load_all")
+                    yield Static("REFRESH ALL: Catalog → Verify Fields → Members",classes="input_hint")
 
-                        yield Static(
-                            "Loading...",
-                            id="jwt_status",
-                            classes="auth_content",
-                        )
-
-                    with Vertical(
-                        classes="auth_panel"
-                    ):
-                        yield Static(
-                            "COOKIE SESSION  /  LIVE VALIDATION",
-                            classes="auth_heading",
-                        )
-
-                        yield Static(
-                            "Loading...",
-                            id="cookie_status",
-                            classes="auth_content",
-                        )
-
-                # CREDENTIAL EDITOR
-
-                with Horizontal(id="credentials"):
-
-                    with Vertical(
-                        classes="credential_group"
-                    ):
-                        yield Label(
-                            "OIC_BEARER_TOKEN",
-                            classes="input_label",
-                        )
-
-                        yield Input(
-                            placeholder="Paste JWT here...",
-                            password=True,
-                            id="token",
-                        )
-
-                        yield Static(
-                            "JWT status updates immediately.",
-                            classes="input_hint",
-                        )
-
-                    with Vertical(
-                        classes="credential_group"
-                    ):
-                        yield Label(
-                            "OIC_COOKIE",
-                            classes="input_label",
-                        )
-
-                        yield Input(
-                            placeholder=(
-                                "Paste complete Cookie header..."
-                            ),
-                            password=True,
-                            id="cookie",
-                        )
-
-                        yield Static(
-                            "Cookie changes trigger GenToken validation.",
-                            classes="input_hint",
-                        )
-
-                # ACTIONS
-
-                with Horizontal(id="toolbar"):
-
-                    yield Button(
-                        "RELOAD .ENV",
-                        id="reload",
-                    )
-
-                    yield Button(
-                        "SAVE .ENV",
-                        id="save",
-                    )
-
-                    yield Button(
-                        "CHECK SESSION",
-                        id="check",
-                    )
-
-                    yield Button(
-                        "TEST API",
-                        id="test",
-                    )
-
-                    yield Button(
-                        "START COLLECTION",
-                        id="start",
-                    )
-
-                    yield Button(
-                        "STOP",
-                        id="stop",
-                    )
-
-                    yield Button(
-                        "OPEN OUTPUT",
-                        id="open",
-                    )
-
-                # OUTPUT + CATEGORIES
-
-                with Horizontal(id="config_row"):
-
-                    with Vertical(
-                        id="output_group"
-                    ):
-                        yield Label(
-                            "OUTPUT DIRECTORY",
-                            classes="input_label",
-                        )
-
-                        yield Input(
-                            value="output",
-                            id="output",
-                        )
-
-                    with Vertical(
-                        id="category_group"
-                    ):
-                        yield Label(
-                            "INSURANCE CATEGORIES",
-                            classes="input_label",
-                        )
-
-                        with Horizontal(
-                            id="categories"
-                        ):
-                            for code in PROFILES:
-                                yield Checkbox(
-                                    code,
-                                    value=(
-                                        code in args.codes
-                                    ),
-                                    id=f"code_{code}",
-                                )
-
-                # SUMMARY
-
-                yield Static(
-                    "AVAILABLE  5"
-                    "       SUCCESS  0"
-                    "       FAILED  0"
-                    "       RECORDS  0",
-                    id="summary",
-                )
-
-                # CATALOG
-
+                # Retain legacy callback targets without allocating visible space.
+                yield Static("",id="summary")
                 with Vertical(id="catalog_panel"):
+                    yield Static("INSURANCE DATA CATALOG",id="catalog_title")
+                    yield DataTable(id="table",cursor_type="row",zebra_stripes=True)
 
-                    yield Static(
-                        "INSURANCE DATA CATALOG",
-                        id="catalog_title",
-                    )
+                with Vertical(classes="section",id="data_panel"):
+                    yield Static("02 / CATALOG & MEMBER INVENTORY",classes="section_title")
+                    with Horizontal(id="data_summary"):
+                        yield Static("FIELD CATALOG / Local caches",id="catalog_status")
+                        yield Static("MEMBER INVENTORY / NOT PREPARED",id="member_status")
+                    yield Static("",id="cube_matrix",markup=False)
+                    yield Static("Fields: Verified / Total | Hierarchies: Complete / Total",classes="input_hint")
+                    with Horizontal(classes="actions"):
+                        yield Button("REFRESH CATALOG",id="refresh_all_catalogs")
+                        yield Button("VERIFY FIELDS",id="export_verified_catalog")
+                        yield Button("REFRESH MEMBERS",id="prepare_all_dimensions")
+                        yield Button("EXPORT CATALOG",id="export_catalog")
 
-                    yield DataTable(
-                        id="table",
-                        cursor_type="row",
-                        zebra_stripes=True,
-                    )
+                with Vertical(classes="section",id="job_panel"):
+                    with Horizontal(id="job_header"):
+                        yield Static("03 / JOB MANAGEMENT",classes="section_title")
+                        yield Button("+ QUERY",id="open_designer")
+                        yield Button("+ JOB",id="open_job_designer")
+                    with Horizontal(id="job_lists"):
+                        with Vertical(id="applied_panel"):
+                            yield Static("APPLIED — 0 QUERIES / 0 JOBS",id="applied_title")
+                            yield OptionList(id="applied_query_list",compact=True,markup=False)
+                        with Vertical(id="pending_panel"):
+                            yield Static("PENDING JOBS — 0",id="pending_job_title")
+                            yield OptionList(id="pending_job_list",compact=True,markup=False)
+                    with Horizontal(id="execution_actions"):
+                        yield Button("RUN QUERIES",id="run_queries",variant="success")
+                        yield Button("START COLLECTION",id="start",variant="success")
+                        yield Button("RESUME",id="resume_run")
+                        yield Button("JOB PLAN",id="job_plan")
+                    yield Static("SELECTED: NONE",id="selected_query_summary")
+                    with Horizontal(id="selection_actions"):
+                        yield Button("EDIT",id="edit_selected")
+                        yield Button("REMOVE",id="remove_selected",variant="error")
+                        yield Button("MOVE UP",id="move_selected_up")
+                        yield Button("MOVE DOWN",id="move_selected_down")
 
-                # PROGRESS
-
-                with Vertical(id="progress_panel"):
-
-                    yield Static(
-                        "READY / Waiting for user action",
-                        id="status",
-                    )
-
-                    yield ProgressBar(
-                        total=5,
-                        show_eta=False,
-                        show_percentage=True,
-                        id="progress",
-                    )
-
-                # ACTIVITY LOG
+                with Vertical(id="progress_panel",classes="section operation_idle"):
+                    with Horizontal(id="monitor_body"):
+                        with Vertical(id="monitor_info"):
+                            yield Static("04 / OPERATION & COLLECTION MONITOR",classes="section_title")
+                            yield Static("READY / Waiting for user action",id="status",markup=False)
+                            yield Static("WORKER SLOTS — | SPEED — | ETA —",id="collection_metrics",markup=False)
+                            yield ProgressBar(total=100,show_eta=False,show_percentage=True,id="progress")
+                        with Horizontal(id="monitor_actions"):
+                            yield Button("STOP",id="stop",variant="error")
+                            yield Button("FORCE STOP",id="force_stop",variant="error")
 
                 with Vertical(id="activity_panel"):
-
-                    yield Static(
-                        "ACTIVITY LOG",
-                        id="activity_title",
-                    )
-
-                    yield RichLog(
-                        id="activity",
-                        markup=True,
-                        highlight=False,
-                        wrap=True,
-                        auto_scroll=True,
-                    )
-
+                    yield Static("05 / ACTIVITY LOG",id="activity_title")
+                    yield RichLog(id="activity",markup=True,highlight=False,wrap=True,auto_scroll=True)
             yield Footer()
 
         # ====================================================
         # INITIALIZATION
         # ====================================================
 
+        def on_resize(self,event):
+            if self.is_mounted and apply_ui_layout(self,event.size.width,event.size.height):
+                if self.catalog_snapshot:
+                    self.update_catalog_summary()
+
+        # Replace on_mount() inside class OICApp only.
+
         def on_mount(self) -> None:
+            apply_ui_layout(
+                self,
+                self.size.width,
+                self.size.height,
+            )
+
             table = self.query_one(
                 "#table",
                 DataTable,
@@ -2773,17 +3144,37 @@ def launch_terminal_ui(args) -> None:
                     key=code,
                 )
 
-            self.query_one(
-                "#stop",
-                Button,
-            ).disabled = True
+            self.query_one("#stop", Button).disabled = True
+            self.query_one("#force_stop", Button).disabled = True
 
-            # Load local configuration without making
-            # any network requests.
+            self.select_category("MV")
+
+            self.set_interval(
+                1.0,
+                self.poll_selected_run,
+            )
+
+            self.set_interval(
+                1.0,
+                self.poll_applied_selection,
+            )
+
+            from oic_all_dim_prepare import load_all_catalogs
+
+            self.catalog_snapshot = load_all_catalogs()
+            self.field_catalog = self.catalog_snapshot["MV/FY"][1]
+
+            self.update_catalog_summary()
+            self.reload_member_summary()
 
             self.reload_from_env(
-                auto_check=False
+                auto_check=False,
             )
+
+            self.adopt_legacy_plan()
+            self.poll_applied_selection()
+            self.reconnect_active_batch()
+            self.refresh_selection_actions()
 
             self.info(
                 "Terminal UI initialized.",
@@ -2795,30 +3186,39 @@ def launch_terminal_ui(args) -> None:
                 "Cookie requires GenToken verification."
             )
 
-            # Live local JWT countdown.
+            # Live JWT countdown.
+
             self.set_interval(
                 1.0,
                 self.refresh_auth_cards,
             )
 
-            # Periodically detect external .env changes.
+            # Reload Cookie and JWT without requesting GenToken.
+
             self.set_interval(
                 3.0,
                 self.watch_env_file,
             )
 
-            # Revalidate Session while the application
-            # remains open. Does not run before UI startup.
-            self.set_interval(
-                SESSION_RECHECK_SECONDS,
-                self.periodic_session_check,
+            # AUTO AUTH PROCESS WATCHDOG
+            # Independent from collection and authentication states.
+
+            self._auto_auth_watchdog_lock = threading.Lock()
+
+            # Allow the initial AUTO AUTH process to start.
+
+            self._auto_auth_next_launch = (
+                time.monotonic() + 10.0
             )
 
-            # Initial network validation starts AFTER
-            # the UI has mounted and become usable.
-            self.set_timer(
-                0.5,
-                self.action_check_session,
+            self.set_interval(
+                5.0,
+                self.watch_auto_auth,
+            )
+
+            self.info(
+                "AUTO AUTH WATCHDOG | ENABLED | Interval: 5s",
+                "success",
             )
 
         # ====================================================
@@ -2892,18 +3292,24 @@ def launch_terminal_ui(args) -> None:
         def refresh_auth_cards(self) -> None:
             if not self.is_mounted:
                 return
+            try:
+                self.query_one("#jwt_status", Static)
+                self.query_one("#cookie_status", Static)
+            except NoMatches:
+                return
 
             details = jwt_info(
                 self.token_value()
             )
 
-            jwt_status = details["status"]
+            jwt_status = "RENEWING" if self.auth_operation == "REFRESHING" else details["status"]
 
             jwt_color = {
                 "VALID": "#79c7aa",
                 "EXPIRED": "#ed9898",
                 "INVALID": "#ed9898",
                 "MISSING": "#dfbf86",
+                "RENEWING": "#dfbf86",
             }.get(
                 jwt_status,
                 "#aebdc6",
@@ -2931,13 +3337,19 @@ def launch_terminal_ui(args) -> None:
                 "\n"
                 f"Time Left    {details['remaining']}"
                 "\n"
-                "Source       .env / editor"
+                f"Operation    {self.auth_operation}"
             )
+            from oic_all_dim import auth_status
+            auth=auth_status()
+            stamp=lambda key: datetime.fromtimestamp(auth[key]).strftime("%H:%M:%S") if auth.get(key) else "—"
+            jwt_content.append(f"\nAuto Refresh ENABLED | Count {auth.get('refresh_count',0)} | Last {stamp('last_refresh')}")
 
             self.query_one(
                 "#jwt_status",
                 Static,
-            ).update(jwt_content)
+            ).update(Text.assemble((jwt_status,f"bold {jwt_color}"),"  |  "+str(details["remaining"]),
+                                   "\nExpires: "+str(details["expires"]),
+                                   f"\nRefreshes: {auth.get('refresh_count',0)}"))
 
             cookie_colors = {
                 "VALID": "#79c7aa",
@@ -2977,10 +3389,16 @@ def launch_terminal_ui(args) -> None:
                 + "\n"
                 f"Last Check   {self.cookie_checked_at}"
                 "\n"
-                "Validation   GenToken endpoint"
+                f"Validation   {self.auth_operation}"
                 "\n"
                 "Expiry       Server controlled"
             )
+            cookie_content.append(f"\nAuto Auth ENABLED | Re-logins {auth.get('relogin_count',0)} | Last {stamp('last_login')}")
+            cookie_content.append(f"\nAttempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)}")
+            if auth.get("next_retry_at"):
+                cookie_content.append(f"\nNext retry   {max(0,int(auth['next_retry_at']-time.time()))}s")
+            if auth.get("last_failure_reason"):
+                cookie_content.append(f"\nLast failure {auth['last_failure_reason']}")
 
             if self.cookie_message:
                 cookie_content.append(
@@ -2991,7 +3409,15 @@ def launch_terminal_ui(args) -> None:
             self.query_one(
                 "#cookie_status",
                 Static,
-            ).update(cookie_content)
+            ).update(Text.assemble((self.cookie_state,f"bold {cookie_color}"),
+                                    "\nLast check: "+str(self.cookie_checked_at),
+                                    f"\nRe-logins: {auth.get('relogin_count',0)}"))
+            self.query_one("#auth_runtime",Static).update(Text(
+                f"{self.auth_operation} | AUTO ENABLED\nAttempts {auth.get('relogin_attempts',0)} | Failures {auth.get('relogin_failures',0)}"+
+                (f" | Retry {max(0,int(auth['next_retry_at']-time.time()))}s" if auth.get("next_retry_at") else "")))
+            self.query_one("#auth_details",Static).update(
+                Text.assemble(("JWT DETAILS\n","bold #c9b996"),jwt_content,
+                              ("\nCOOKIE DETAILS\n","bold #c9b996"),cookie_content))
 
         # ====================================================
         # CONFIGURATION LOAD
@@ -3051,6 +3477,7 @@ def launch_terminal_ui(args) -> None:
             ).value = output
 
             self.active_token = ""
+            self.auth_operation = "IDLE"
 
             self.cookie_state = (
                 "NOT CHECKED"
@@ -3088,41 +3515,216 @@ def launch_terminal_ui(args) -> None:
         # EXTERNAL .ENV WATCHER
         # ====================================================
 
-        def watch_env_file(self) -> None:
-            if self.busy:
+        def action_auto_auth(self):
+            if getattr(self,"offline_operation",None):
                 return
+            from oic_all_dim import AUTH_RETRY_PATH,auth_status
+            if self.busy or self.active_run is not None:
+                if not self.stop_event.is_set() and auth_status().get("state") in ("WAITING_AUTH","AUTH_RETRY_WAIT"):
+                    AUTH_RETRY_PATH.touch()
+                    self.info("AUTH | Retry requested")
+                return
+            if self.auth_check_running:
+                return
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.set_busy(True)
+            self.auto_auth_worker()
 
-            current_signature = (
-                env_signature()
+        @work(thread=True,group="auto-auth",exclusive=True)
+        def auto_auth_worker(self):
+            from oic_all_dim import run_auto_auth,auth_event
+            error=None
+            try:
+                run_auto_auth(self.stop_event.is_set,force=True)
+            except Exception as exc:
+                error=getattr(exc,"kind",type(exc).__name__)
+                auth_event("ERROR",last_error=error,cookie_status="NOT CHECKED")
+            self.call_from_thread(self.auto_auth_finished,error)
+
+        def auto_auth_finished(self,error):
+            self.set_busy(False)
+            self.sync_runtime_credentials()
+            self.info("AUTH | "+("Login completed" if not error else error),"success" if not error else "warning")
+
+        def sync_runtime_credentials(self):
+            from oic_all_dim import (
+                credential_values,
+                auth_status,
+                jwt_exp,
+                AUTH_RECOVERY_STATES,
             )
 
-            if (
-                current_signature
-                == self.last_env_signature
+            active = (
+                self.busy
+                or self.active_run is not None
+                or self.catalog_running
+            )
+
+            # Always synchronize authentication independently
+            # from self.dirty and collection state.
+
+            signature = env_signature()
+
+            cookie, token = credential_values()
+
+            cookie = normalize_cookie(cookie)
+            token = normalize_token(token)
+
+            cookie_changed = False
+
+            if signature != self.last_env_signature:
+
+                cookie_changed = cookie != self.cookie_value()
+                token_changed = token != self.token_value()
+
+                # Update tracking values before updating inputs
+                # to prevent redundant authentication requests.
+
+                self.last_cookie_value = cookie
+                self.last_token_value = token
+                self.active_token = token
+
+                if cookie_changed:
+                    self.query_one("#cookie", Input).value = cookie
+
+                if token_changed:
+                    self.query_one("#token", Input).value = token
+
+                self.last_env_signature = signature
+
+                # Preserve self.dirty and unsaved output settings.
+
+            # Read the authoritative shared authentication status.
+
+            status = auth_status()
+            state = status.get("state", "IDLE")
+            shared_cookie_status = status.get("cookie_status")
+            current_exp = jwt_exp(self.token_value())
+
+            credentials_match = (
+                self.cookie_value() == cookie
+                and self.token_value() == token
+            )
+
+            auth_verified = (
+                credentials_match
+                and bool(cookie)
+                and current_exp > 0
+                and shared_cookie_status == "VALID"
+                and status.get("expires") == current_exp
+            )
+
+            # Display the actual shared authentication result.
+
+            if not self.cookie_value():
+
+                self.cookie_state = "MISSING"
+                self.cookie_message = "Cookie is missing"
+                self.cookie_checked_at = "—"
+
+            elif auth_verified:
+
+                self.cookie_state = "VALID"
+                self.cookie_message = "Shared authentication validated"
+
+                if status.get("last_check"):
+                    self.cookie_checked_at = datetime.fromtimestamp(
+                        status["last_check"]
+                    ).strftime("%H:%M:%S")
+
+            elif credentials_match and shared_cookie_status in (
+                "CHECKING",
+                "SESSION_EXPIRED",
+                "REJECTED",
+                "ERROR",
+                "NOT CHECKED",
+                "MISSING",
             ):
-                return
 
-            if self.dirty:
-                # Preserve unsaved editor changes.
-                return
+                self.cookie_state = shared_cookie_status
+                self.cookie_message = (
+                    status.get("last_error")
+                    or shared_cookie_status
+                )
 
-            self.info(
-                "External .env change detected. Reloading.",
-                "warning",
+            elif cookie_changed:
+
+                # Only invalidate an actual Cookie change
+                # when shared validation has not been confirmed.
+
+                self.cookie_state = "NOT CHECKED"
+                self.cookie_message = "Awaiting shared authentication status"
+                self.cookie_checked_at = "—"
+
+            # Synchronize authentication operation independently.
+
+            if state in (
+                "REFRESHING",
+                *AUTH_RECOVERY_STATES,
+                "ERROR",
+                "STOPPED",
+            ):
+                self.auth_operation = state
+
+            elif state == "IDLE":
+                self.auth_operation = "IDLE"
+
+            # Log only new shared authentication events.
+
+            event = status.get("updated_at")
+
+            if event and event != getattr(self, "last_auth_event", None):
+
+                self.last_auth_event = event
+
+                self.info(
+                    "AUTH | " + state,
+                    "error" if state == "ERROR" else "info",
+                )
+
+            # Preserve existing manual AUTO AUTH button behavior.
+
+            self.query_one("#auto_auth", Button).disabled = (
+                bool(getattr(self, "offline_operation", None))
+                or self.auth_check_running
+                or (
+                    active
+                    and (
+                        self.stop_event.is_set()
+                        or state not in (
+                            "WAITING_AUTH",
+                            "AUTH_RETRY_WAIT",
+                        )
+                    )
+                )
             )
 
-            self.reload_from_env(
-                auto_check=True
-            )
+            self.refresh_auth_cards()
+
+            # Local synchronization only.
+            # No GenToken, Selenium, additional timers or database changes.
+            # Existing JWT expiry matching retained.
+            # Windows runtime verification is still required.
+
+        def watch_env_file(self) -> None:
+            if self.auth_check_running:
+                return
+
+            # Reload shared credentials only.
+            # Never trigger another GenToken request.
+            self.sync_runtime_credentials()
 
         # ====================================================
         # SAVE .ENV
         # ====================================================
 
         def save_credentials(self) -> None:
-            if self.busy:
+            if self.busy or self.active_run is not None:
                 return
 
+            if not self.dirty:
+                self.sync_runtime_credentials()
             try:
                 token = self.token_value()
                 cookie = self.cookie_value()
@@ -3169,6 +3771,7 @@ def launch_terminal_ui(args) -> None:
 
                 if current != self.last_token_value:
                     self.last_token_value = current
+                    self.auth_sequence += 1
                     self.dirty = True
 
                     self.refresh_auth_cards()
@@ -3246,13 +3849,85 @@ def launch_terminal_ui(args) -> None:
             )
 
         def periodic_session_check(self) -> None:
-            if self.busy:
+            if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
                 return
 
             if not self.cookie_value():
                 return
 
             self.action_check_session()
+
+        # Add this method inside class OICApp.
+        # Uses the existing launch_auto_auth() function.
+
+        @work(
+            thread=True,
+            group="auto-auth-watchdog",
+            exclusive=False,
+            exit_on_error=False,
+        )
+        def watch_auto_auth(self) -> None:
+
+            if os.name != "nt":
+                return
+
+            # Prevent overlapping watchdog executions.
+
+            lock = self._auto_auth_watchdog_lock
+
+            if not lock.acquire(blocking=False):
+                return
+
+            try:
+
+                from oic_auto_auth import auto_auth_running
+
+                # AUTO AUTH is already running.
+
+                if auto_auth_running():
+                    return
+
+                # Prevent repeated window launches during startup.
+
+                if time.monotonic() < self._auto_auth_next_launch:
+                    return
+
+                self.call_from_thread(
+                    self.info,
+                    "AUTO AUTH WATCHDOG | Process stopped. Restarting...",
+                    "warning",
+                )
+
+                # Launch an independent visible terminal window.
+
+                launch_auto_auth()
+
+                # Allow the new process to acquire its instance lock
+                # before another restart attempt.
+
+                self._auto_auth_next_launch = (
+                    time.monotonic() + 15.0
+                )
+
+            except Exception as exc:
+
+                self._auto_auth_next_launch = (
+                    time.monotonic() + 15.0
+                )
+
+                self.call_from_thread(
+                    self.info,
+                    f"AUTO AUTH WATCHDOG | ERROR | {type(exc).__name__}",
+                    "error",
+                )
+
+            finally:
+
+                lock.release()
+
+            # Detects stopped processes, not frozen processes.
+            # Active while Main Collector remains open.
+            # Windows runtime verification is still required.
 
         # ====================================================
         # ASYNCHRONOUS SESSION VALIDATION
@@ -3268,13 +3943,19 @@ def launch_terminal_ui(args) -> None:
 
             self.cancel_auth_timer()
 
-            if self.busy:
+            if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
                 return
 
             cookie = self.cookie_value()
 
             if not cookie:
                 self.auth_sequence += 1
+                from oic_all_dim import read_env as shared_env
+                config=shared_env()
+                if config.get("USER") and config.get("PASSWORD") and not getattr(self,"auto_start_attempted",False):
+                    self.auto_start_attempted=True
+                    self.action_auto_auth()
+                    return
 
                 self.cookie_state = "MISSING"
                 self.cookie_message = "Enter OIC_COOKIE"
@@ -3286,14 +3967,12 @@ def launch_terminal_ui(args) -> None:
 
             sequence = self.auth_sequence
 
+            self.auth_check_running = True
+            self.auth_operation = "CHECKING"
             self.cookie_state = "CHECKING"
             self.cookie_message = "Contacting GenToken..."
 
             self.refresh_auth_cards()
-
-            self.info(
-                "Checking OIC Session via GenToken..."
-            )
 
             self.validate_session_worker(
                 sequence,
@@ -3310,24 +3989,22 @@ def launch_terminal_ui(args) -> None:
             cookie: str,
         ) -> None:
             """
-            A separate requests.Session is used for
+            A separate curl_cffi Session is used for
             each validation.
 
             Results are applied only when the Cookie
             still matches the value being validated.
             """
 
-            client = OICClient(
-                cookie=cookie,
-                token="",
-                timeout=45,
-                retries=2,
-            )
-
+            client = None
             try:
-                token = client.request_token(
-                    "AH"
-                )
+                from oic_all_dim import authentication_lock,credential_values,auth_event,publish_credentials,jwt_exp,auth_status
+                with authentication_lock():
+                    expected=credential_values()
+                    client = OICClient(cookie=cookie,token="",timeout=45,retries=2)
+                    token = client.request_token("AH")
+                    if cookie==expected[0] and publish_credentials(expected,client.cookie_header(),token):
+                        auth_event("IDLE",cookie_status="VALID",expires=jwt_exp(token),last_check=time.time(),last_refresh=time.time(),refresh_count=auth_status().get("refresh_count",0)+1)
 
                 updated_cookie = (
                     client.cookie_header()
@@ -3353,7 +4030,8 @@ def launch_terminal_ui(args) -> None:
                 )
 
             finally:
-                client.close()
+                if client is not None:
+                    client.close()
 
         def session_validation_finished(
             self,
@@ -3366,7 +4044,15 @@ def launch_terminal_ui(args) -> None:
             # Discard stale results if the user edited
             # the Cookie while the request was running.
 
+            self.auth_check_running = False
+            self.auth_operation = "IDLE"
             if sequence != self.auth_sequence:
+                if self.cookie_value() and self.cookie_value()!=original_cookie and not self.busy:
+                    self.schedule_auth_check(delay=0.3)
+                elif self.cookie_state=="CHECKING":
+                    self.cookie_state="NOT CHECKED"
+                    self.cookie_message="Credential editor changed; automatic validation will retry"
+                self.refresh_auth_cards()
                 return
 
             if self.busy:
@@ -3402,6 +4088,7 @@ def launch_terminal_ui(args) -> None:
                 else:
                     self.cookie_state = "ERROR"
 
+                self.auth_operation = "ERROR"
                 message = str(error)
 
                 self.cookie_message = message[:80]
@@ -3414,20 +4101,17 @@ def launch_terminal_ui(args) -> None:
                     "error",
                 )
 
-                self.query_one(
-                    "#status",
-                    Static,
-                ).update(
-                    "AUTHENTICATION REQUIRED / "
-                    "Edit Cookie and retry"
-                )
+                # Keep session failures in the auth cards and log, not the operation monitor.
 
-                # Intentionally do not exit.
-                # All editor controls stay enabled.
+                # A confirmed expired session can use the existing browser login once.
+                if isinstance(error,OICSessionExpired) and not getattr(self,"auto_start_attempted",False):
+                    self.auto_start_attempted=True
+                    self.action_auto_auth()
                 return
 
             # Session is accepted by GenToken.
 
+            self.auth_operation = "VALID"
             self.cookie_state = "VALID"
             self.cookie_message = "GenToken successful"
 
@@ -3469,11 +4153,8 @@ def launch_terminal_ui(args) -> None:
 
                 self.dirty = False
 
-                self.info(
-                    "Session VALID / "
-                    "fresh JWT and Cookie saved to .env",
-                    "success",
-                )
+                self.cookie_message = "GenToken successful / saved to .env"
+                self.refresh_auth_cards()
 
             except OSError as exc:
                 self.info(
@@ -3482,13 +4163,7 @@ def launch_terminal_ui(args) -> None:
                     "warning",
                 )
 
-            self.query_one(
-                "#status",
-                Static,
-            ).update(
-                "READY / Session VALID / "
-                "GenToken successful"
-            )
+            # Authentication status remains in the existing validation cards.
 
         # ====================================================
         # BUTTON EVENTS
@@ -3500,40 +4175,78 @@ def launch_terminal_ui(args) -> None:
         ) -> None:
             button_id = event.button.id
 
-            if button_id == "reload":
+            if button_id == "settings":
+                self.toggle_settings()
+
+            elif button_id == "open_query_output":
+                self.action_open_output(query=True)
+
+            elif button_id == "reload":
                 self.action_reload_config()
 
             elif button_id == "save":
                 self.save_credentials()
 
-            elif button_id == "check":
-                self.action_check_session()
+            elif button_id in ("clear_token","clear_cookie"):
+                if not self.busy and not self.catalog_running:
+                    name=button_id.split("_",1)[1]
+                    self.auth_sequence += 1
+                    self.cancel_auth_timer()
+                    self.query_one("#"+name,Input).value=""
+                    if name=="token":
+                        self.active_token=""
+                    self.dirty=True
+                    self.refresh_auth_cards()
 
-            elif button_id == "test":
-                self.action_test_api()
+            elif button_id in ("show_token","show_cookie"):
+                field=self.query_one("#"+button_id.split("_",1)[1],Input)
+                field.password=not field.password
+                event.button.label="SHOW" if field.password else "HIDE"
+            elif button_id=="auto_auth":
+                self.action_auto_auth()
+            elif button_id=="run_queries":
+                if not self.busy and not self.catalog_running and not self.auth_check_running:
+                    self.start_selected_query()
+            elif button_id=="job_plan":
+                self.action_prepare_pending_jobs()
+            elif button_id=="load_all":
+                self.start_catalog_workflow("all")
 
             elif button_id == "start":
                 self.action_start_collection()
 
             elif button_id == "stop":
                 self.action_stop_collection()
+            elif button_id == "force_stop":
+                self.force_stop_collection()
+            elif button_id in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
+                self.manage_selected_item({"edit_selected":"edit","remove_selected":"remove",
+                    "move_selected_up":"up","move_selected_down":"down"}[button_id])
 
             elif button_id == "open":
                 self.action_open_output()
+
+            elif button_id == "resume_run":
+                self.resume_selected_item()
+            elif button_id == "open_job_designer":
+                self.open_job_designer()
+            elif button_id == "export_catalog":
+                self.action_export_catalog()
+            elif button_id == "open_designer":
+                self.open_query_designer()
+            elif button_id == "prepare_all_dimensions":
+                self.action_prepare_all_dimensions()
+            elif button_id == "refresh_all_catalogs":
+                self.start_catalog_workflow("catalog")
+            elif button_id == "export_verified_catalog":
+                self.start_catalog_workflow("verify")
 
         # ====================================================
         # SELECTED INSURANCE CLASSES
         # ====================================================
 
         def selected_codes(self) -> list[str]:
-            return [
-                code
-                for code in PROFILES
-                if self.query_one(
-                    f"#code_{code}",
-                    Checkbox,
-                ).value
-            ]
+            return [self.selected_code]
 
         # ====================================================
         # COLLECTION ACTIONS
@@ -3544,12 +4257,131 @@ def launch_terminal_ui(args) -> None:
                 mode="test"
             )
 
-        def action_start_collection(self) -> None:
-            self.start_job(
-                mode="collect"
-            )
+        def action_start_collection(self,jid=None) -> None:
+            if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
+                return
+            try:
+                entries=read_applied_jobs()["jobs"]
+                jobs=[j for j in entries if j["status"]=="READY" and (jid is None or j["job_id"]==jid)]
+                if jid is None and any(j["status"]=="PENDING" for j in entries):
+                    self.info("Pending jobs are excluded until JOB PLAN is complete.","warning")
+                if not jobs:
+                    self.info("No ready jobs; APPLY and JOB PLAN first.","warning")
+                    return
+                self.save_credentials()
+            except Exception as exc:
+                self.info(str(exc),"error")
+                return
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.set_busy(True)
+            self.query_one("#status",Static).update("COLLECTING / Starting workers")
+            self.query_one("#progress",ProgressBar).update(total=100,progress=0)
+            self.all_collection_snapshot=None
+            self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
+            self.all_collection_worker(jobs,self.catalog_snapshot)
+
+        @work(thread=True,group="all-collection",exclusive=True)
+        def all_collection_worker(self,jobs,catalogs):
+            outcomes=[]
+            error=None
+            jid=None
+            try:
+                from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_extraction
+                from oic_all_dim_prepare import normalize_settings
+                with supervisor_lock():
+                    db=OICDatabase(DB_PATH)
+                    try:
+                        db.initialize_schema()
+                        recover_old_runs(db)
+                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                        if any(latest.get(job["job_id"])!=job for job in jobs):
+                            raise RuntimeError("Job queue changed; start again")
+                        for index,job in enumerate(jobs,1):
+                            if self.stop_event.is_set():
+                                break
+                            jid=job["job_id"]
+                            prep=job["preparation_id"]
+                            saved=db.get_preparation(prep)
+                            if not saved or saved["status"]!="READY":
+                                raise RuntimeError(f"{jid}: JOB PLAN REQUIRED")
+                            stored=normalize_settings(json.loads(saved["summary_json"])["plan_settings"])
+                            if not stored.get("scope"):
+                                stored["scope"]=[k for k in catalogs if db.conn.execute(
+                                    "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",(prep,k)).fetchone()]
+                            if stored!=job["config"]:
+                                raise RuntimeError(f"{jid}: configuration differs from saved plan; JOB PLAN REQUIRED")
+                            self.call_from_thread(self.job_operation_started,jid,f"START COLLECTION {index}/{len(jobs)}")
+                            result=run_extraction(db,prep_id=prep,catalogs=catalogs,stop_event=self.stop_event,
+                                on_progress=lambda snapshot:self.call_from_thread(self.all_collection_progress,snapshot))
+                            active=bool(db.active_runs())
+                            summary=json.loads(db.get_preparation(prep)["summary_json"])
+                            export=summary.get("excel_export",{})
+                            state="STOPPING" if active else "STOPPED" if self.stop_event.is_set() else "PARTIAL" if result else "COMPLETED"
+                            outcomes.append((jid,state,export.get("status","-")))
+                            jid=None
+                            if state!="COMPLETED":
+                                break
+                    finally:
+                        db.close()
+            except Exception as exc:
+                error=str(exc)
+                if jid:
+                    outcomes.append((jid,"ERROR","-"))
+            finally:
+                self.call_from_thread(self.all_collection_finished,outcomes,len(jobs),error)
+
+        def all_collection_progress(self,snapshot):
+            if not snapshot:
+                return
+            self.all_collection_snapshot=snapshot
+            run=snapshot["run"]
+            t=snapshot["totals"]
+            self.query_one("#progress",ProgressBar).update(total=max(1,t["planned"]),progress=t["covered"])
+            state="STOPPING" if self.stop_event.is_set() or run["stop"] else "RUNNING" if run["barrier"] else "STARTING"
+            if run["state"]!="RUNNING":
+                state=run["state"]
+            elif state=="RUNNING" and snapshot.get("auth",{}).get("state") in ("REFRESHING","RELOGIN_RUNNING","AUTH_VALIDATING","AUTH_RETRY_WAIT","WAITING_AUTH","AUTH_RECOVERED"):
+                state=snapshot["auth"]["state"]
+            export=t.get("excel_export",{})
+            if export.get("status")=="EXPORTING":
+                state="EXPORTING"
+            elapsed=max(0,time.time()-run["created_at"])
+            speed=t.get("run_cells",0)/elapsed if elapsed>0 else 0
+            remaining=max(0,t["planned"]-t["covered"])
+            eta=(f"{int(remaining/speed)//3600}h {int(remaining/speed)%3600//60:02d}m") if speed>0 and remaining and state=="RUNNING" else "—"
+            self.query_one("#collection_metrics",Static).update(
+                f"WORKER SLOTS {t['running']}/{run['workers']} | RUN AVG {speed:,.1f} cells/s | ETA (run avg) {eta}")
+            self.query_one("#status",Static).update(
+                f"{self.active_job_id or '-'} / COLLECTION / {state} / Jobs {t['jobs_done']}/{t['jobs']} / "
+                f"Cells {t['covered']:,}/{t['planned']:,} / "
+                f"Running {t['running']} / Failed {t['failed']} / Splits {t['splits']} / "
+                + ("Excel deferred" if export.get("status")=="DEFERRED" else
+                   f"Excel {export.get('status','-')} / {export.get('rows',0):,} rows / {export.get('files',0)} files"))
+
+        def all_collection_finished(self,outcomes,total,error):
+            self.active_job_id=None
+            self.set_busy(False)
+            self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
+            self.poll_jobs(force=True)
+            self.watch_env_file()
+            self.reload_member_summary()
+            completed=sum(state=="COMPLETED" for _,state,_ in outcomes)
+            status="ERROR" if error else "STOPPED" if self.stop_event.is_set() else "COMPLETED" if completed==total else "INCOMPLETE"
+            detail=f"COLLECTION {status} / {completed}/{total} completed / {total-len(outcomes)} not started"
+            for jid,state,export in outcomes:
+                self.info(f"{jid} / {state} / Excel {export}","success" if state=="COMPLETED" else "warning")
+            if completed==total:
+                self.query_one("#progress",ProgressBar).update(total=1,progress=1)
+            self.query_one("#status",Static).update(detail)
+            self.info(detail+(" / "+error if error else ""),"error" if error else "info")
 
         def action_stop_collection(self) -> None:
+            if self.active_run is not None:
+                (self.active_run / "stop.flag").touch()
+                self.info("STOPPING / No new queries or tasks; workers finish active requests.", "warning")
+                self.query_one("#status", Static).update("STOPPING / Waiting for workers")
+                return
             if not self.busy:
                 return
 
@@ -3569,14 +4401,24 @@ def launch_terminal_ui(args) -> None:
                 "Finishing current operation"
             )
 
+        def force_stop_collection(self) -> None:
+            if self.active_run is None:
+                return
+            if time.monotonic() > self.force_confirm_until:
+                self.force_confirm_until = time.monotonic() + 8
+                self.info("FORCE STOP will terminate active workers. Press again within 8 seconds to confirm.", "warning")
+                return
+            (self.active_run / "stop.flag").touch()
+            (self.active_run / "force_stop.flag").touch()
+            self.force_confirm_until = 0
+            self.info("FORCE STOP requested; completed chunks remain saved.", "warning")
+
         # ====================================================
         # OPEN OUTPUT DIRECTORY
         # ====================================================
 
-        def action_open_output(self) -> None:
-            output_dir = resolve_output_path(
-                self.output_value()
-            )
+        def action_open_output(self,query=False) -> None:
+            output_dir = resolve_output_path(self.output_value()).resolve() if query else BASE_DIR / "output"
 
             try:
                 output_dir.mkdir(
@@ -3620,14 +4462,32 @@ def launch_terminal_ui(args) -> None:
             busy: bool,
         ) -> None:
             self.busy = busy
+            self.query_one("#progress_panel",Vertical).set_class(not (busy or self.active_run is not None),"operation_idle")
+            if busy:
+                self.mask_credentials()
+            self.query_one("#force_stop",Button).display=self.active_run is not None
+            self.query_one("#force_stop",Button).disabled=self.active_run is None
+            self.query_one("#cube_select",Select).disabled=busy
 
             for button_id in (
                 "reload",
                 "save",
-                "check",
-                "test",
+                "load_all",
+                "job_plan",
+                "run_queries",
+                "clear_token",
+                "clear_cookie",
+                "show_token",
+                "show_cookie",
                 "start",
-                "open",
+                "prepare_all_dimensions",
+                "refresh_all_catalogs",
+                "export_verified_catalog",
+                "open_designer",
+                "open_job_designer", "export_catalog", "edit_selected", "remove_selected",
+                "move_selected_up", "move_selected_down",
+                "auto_auth",
+                "resume_run",
             ):
                 self.query_one(
                     f"#{button_id}",
@@ -3653,7 +4513,8 @@ def launch_terminal_ui(args) -> None:
             self.query_one(
                 "#stop",
                 Button,
-            ).disabled = not busy
+            ).disabled = not busy and self.active_run is None
+            self.refresh_selection_actions()
 
         # ====================================================
         # DATA TABLE
@@ -3798,7 +4659,7 @@ def launch_terminal_ui(args) -> None:
             self,
             mode: str,
         ) -> None:
-            if self.busy:
+            if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None or self.query_one("#export_verified_catalog", Button).disabled:
                 return
 
             codes = self.selected_codes()
@@ -3901,17 +4762,14 @@ def launch_terminal_ui(args) -> None:
             self,
             token: str,
             cookie: str,
+            persist: bool = True,
         ) -> None:
+            renewed = token != self.last_token_value
+            self.auth_operation = "VALID"
             self.cookie_state = "VALID"
-            self.cookie_message = (
-                "GenToken successful"
-            )
-
-            self.cookie_checked_at = (
-                datetime.now().strftime(
-                    "%H:%M:%S"
-                )
-            )
+            self.cookie_message = "GenToken successful" if renewed else "Cookie updated by server"
+            if renewed or persist:
+                self.cookie_checked_at = datetime.now().strftime("%H:%M:%S")
 
             self.active_token = token
 
@@ -3930,6 +4788,10 @@ def launch_terminal_ui(args) -> None:
 
             self.refresh_auth_cards()
 
+            if not persist:
+                self.last_env_signature = env_signature()
+                self.dirty = False
+                return
             try:
                 update_env({
                     "OIC_BEARER_TOKEN": token,
@@ -4204,11 +5066,2527 @@ def launch_terminal_ui(args) -> None:
                     exc,
                 )
 
+        # ====================================================
+        # MAIN WINDOW: CONFIG BRIDGE AND CATALOG DISCOVERY
+        # ====================================================
+
+        def job_label(self,job):
+            c=job["config"]
+            keys=c.get("scope") or []
+            scope="ALL" if not keys or len(keys)==15 else ",".join(keys)
+            if job["status"]=="READY":
+                state=self.job_states.get(job["job_id"],"READY")
+            else:
+                state="PREPARING" if self.active_job_id==job["job_id"] else "ERROR" if job.get("error") else "REPLAN REQUIRED" if job.get("preparation_id") else "NOT PREPARED"
+            return f"{job['job_id']} {scope} | W:{c['workers']} X:{c['members_per_request']} Y:{c['years_per_request']} | {state}"
+
+        def adopt_legacy_plan(self):
+            if JOB_LIST_PATH.exists():
+                return
+            try:
+                from oic_all_dim import supervisor_lock
+                with supervisor_lock(), applied_list_write_lock(JOB_LIST_PATH):
+                    if JOB_LIST_PATH.exists():
+                        return
+                    data=read_applied_jobs()
+                    candidates=legacy_plan_candidates(self.catalog_snapshot,data["jobs"])
+                    if len(candidates)!=1:
+                        if candidates:
+                            self.info("Multiple legacy plans found; open JOB DESIGNER and ADOPT PLAN.","warning")
+                        return
+                    prep,settings,original_id=candidates[0]
+                    jid=adopt_job_reference(data,prep,settings,original_id)
+                    save_applied_jobs(JOB_LIST_PATH,data)
+                self.info(f"Existing plan adopted as {jid} | {prep[:12]} | original checkpoints retained","success")
+            except Exception as exc:
+                self.info(f"Existing plan not adopted: {exc}","warning")
+
+        def poll_jobs(self,force=False):
+            try:
+                data=read_applied_jobs()
+                changed=data["revision"]!=self.job_revision
+                now=time.monotonic()
+                if not force and not changed and now-getattr(self,"_job_status_poll",0)<4:
+                    return
+                states=job_statuses(data["jobs"])
+                refresh=force or changed or states!=self.job_states
+                self.applied_jobs=data["jobs"]
+                self.job_states=states
+                self.job_revision=data["revision"]
+                self._job_status_poll=now
+                if refresh:
+                    self.update_query_summary()
+                    self.update_pending_job_summary()
+                self._job_last_error=None
+            except Exception as exc:
+                message=str(exc)
+                if getattr(self,"_job_last_error",None)!=message:
+                    self.info(f"Job list: {message}","warning")
+                self._job_last_error=message
+
+        def mask_credentials(self):
+            for name in ("token","cookie"):
+                self.query_one("#"+name,Input).password=True
+                self.query_one("#show_"+name,Button).label="SHOW"
+
+        def toggle_settings(self):
+            panel=self.query_one("#settings_panel",Vertical)
+            panel.display=not panel.display
+            self.query_one("#settings",Button).label="CLOSE SETTINGS" if panel.display else "SETTINGS"
+            if not panel.display:
+                self.mask_credentials()
+            else:
+                self.refresh_auth_cards()
+
+        def selected_entry(self):
+            jid=self.active_selection_id
+            if not jid:
+                return None
+            for job in self.applied_jobs:
+                if job["job_id"]==jid:
+                    return jid,job["status"]=="READY"
+            if any(q["query_id"]==jid for q in self.applied_queries):
+                return jid,True
+            return None
+
+        def refresh_selection_actions(self):
+            entry=self.selected_entry()
+            self.query_one("#selected_query_summary",Static).update(
+                f"SELECTED: {entry[0]} / {'APPLIED' if entry[1] else 'PENDING'}" if entry else "SELECTED: NONE")
+            locked=self.busy or self.catalog_running or self.active_run is not None
+            for name in ("edit_selected","remove_selected","move_selected_up","move_selected_down"):
+                self.query_one("#"+name,Button).disabled=locked or not entry or (name=="edit_selected" and not entry[0].startswith("J"))
+            self.query_one("#resume_run",Button).disabled=locked or not entry or not entry[1]
+            self.query_one("#run_queries",Button).disabled=locked or not self.applied_queries
+            self.query_one("#start",Button).disabled=locked or not any(j["status"]=="READY" for j in self.applied_jobs)
+            self.query_one("#job_plan",Button).disabled=locked or not any(j["status"]=="PENDING" for j in self.applied_jobs)
+            if not entry:
+                self.active_selection_id=None
+
+        def choose_job_item(self,listing,option):
+            if not option or not option.id:
+                return
+            self.active_selection_id=option.id
+            other_id="pending_job_list" if listing.id=="applied_query_list" else "applied_query_list"
+            other=self.query_one("#"+other_id,OptionList)
+            with other.prevent(OptionList.OptionHighlighted):
+                other.highlighted=None
+            self.refresh_selection_actions()
+
+        def on_option_list_option_highlighted(self,event:OptionList.OptionHighlighted):
+            if event.option_list.id in ("applied_query_list","pending_job_list") and event.option_list.has_focus:
+                self.choose_job_item(event.option_list,event.option)
+
+        def on_option_list_option_selected(self,event:OptionList.OptionSelected):
+            if event.option_list.id in ("applied_query_list","pending_job_list"):
+                self.choose_job_item(event.option_list,event.option)
+
+        def manage_selected_item(self,action):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            entry=self.selected_entry()
+            if not entry:
+                self.info("Select a Q or J first.","warning")
+                return
+            jid,_=entry
+            if jid.startswith("J"):
+                self.manage_job(jid,action)
+            else:
+                self.manage_applied(action,jid)
+
+        def update_pending_job_summary(self):
+            from textual.widgets.option_list import Option
+            listing=self.query_one("#pending_job_list",OptionList)
+            items=[j for j in self.applied_jobs if j["status"]=="PENDING"]
+            ids=[j["job_id"] for j in items]
+            with listing.prevent(OptionList.OptionHighlighted):
+                listing.clear_options()
+                for j in items:
+                    listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+                if ids:
+                    listing.highlighted=ids.index(self.active_selection_id) if self.active_selection_id in ids else None
+            self.refresh_selection_actions()
+            self.query_one("#pending_job_title",Static).update(f"PENDING JOBS — {len(items)} JOB")
+
+        def manage_job(self,jid,action):
+            if self.busy or self.active_run is not None or self.catalog_running:
+                return
+            if action=="edit":
+                self.open_job_designer(jid)
+                return
+            try:
+                from oic_all_dim import supervisor_lock
+                with supervisor_lock(), applied_list_write_lock(JOB_LIST_PATH):
+                    data=read_applied_jobs()
+                    entries=data["jobs"]
+                    index=next(i for i,j in enumerate(entries) if j["job_id"]==jid)
+                    if action=="remove":
+                        entries.pop(index)
+                    elif action in ("up","down"):
+                        group=[i for i,j in enumerate(entries) if j["status"]==entries[index]["status"]]
+                        offset=group.index(index)+(-1 if action=="up" else 1)
+                        if not 0<=offset<len(group):
+                            return
+                        other=group[offset]
+                        entries[index],entries[other]=entries[other],entries[index]
+                    save_applied_jobs(JOB_LIST_PATH,data)
+                self.poll_jobs(force=True)
+            except Exception as exc:
+                self.info(f"{jid}: {exc}","warning")
+
+        def open_job_designer(self,jid=None):
+            if self.busy or self.catalog_running or self.active_run is not None:
+                return
+            try:
+                from oic_parallel_collector import launch_terminal_window
+                command=[sys.executable,str(Path(__file__).resolve()),"--job-designer","--jobs-file",str(JOB_LIST_PATH)]
+                if jid:
+                    command+=["--edit-job",jid]
+                launch_terminal_window([command],title="OIC | Job Designer",cwd=BASE_DIR,
+                    tab_titles=["OIC | Job Designer"],keep_open=False,maximized=True)
+            except Exception as exc:
+                self.info(f"Job Designer launch failed: {exc}","error")
+
+        def action_prepare_pending_jobs(self):
+            if self.busy or self.catalog_running or self.active_run is not None or self.auth_check_running:
+                return
+            try:
+                pending=[j for j in read_applied_jobs()["jobs"] if j["status"]=="PENDING"]
+            except Exception as exc:
+                self.info(str(exc),"error")
+                return
+            if not pending:
+                self.info("Apply a job in JOB DESIGNER first.","warning")
+                return
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.prepare_running=True
+            self.offline_operation="JOB PLAN"
+            self.set_busy(True)
+            self.prepare_pending_jobs_worker(pending,self.catalog_snapshot)
+
+        @work(thread=True,group="prepare-jobs",exclusive=True)
+        def prepare_pending_jobs_worker(self,pending,catalogs):
+            from oic_all_dim import supervisor_lock,OICDatabase,DB_PATH,recover_old_runs,run_prepare
+            errors=[]
+            completed=0
+            stopped=False
+            try:
+                with supervisor_lock():
+                    db=OICDatabase(DB_PATH)
+                    try:
+                        db.initialize_schema()
+                        recover_old_runs(db)
+                        latest={j["job_id"]:j for j in read_applied_jobs()["jobs"]}
+                        if any(latest.get(job["job_id"])!=job for job in pending):
+                            raise RuntimeError("Pending job queue changed; start JOB PLAN again")
+                        for job in pending:
+                            if self.stop_event.is_set():
+                                stopped=True
+                                break
+                            jid=job["job_id"]
+                            self.call_from_thread(self.job_operation_started,jid,"PREPARING")
+                            summary={}
+                            def persist(**changes):
+                                with applied_list_write_lock(JOB_LIST_PATH):
+                                    data=read_applied_jobs()
+                                    item=next((j for j in data["jobs"] if j["job_id"]==jid),None)
+                                    if not item or item["config"]!=job["config"] or item["status"]!="PENDING":
+                                        raise RuntimeError(f"{jid} changed during preparation")
+                                    item.update(changes)
+                                    item["updated_at"]=datetime.now(timezone.utc).isoformat()
+                                    save_applied_jobs(JOB_LIST_PATH,data)
+                            def progress(event,**data):
+                                if event=="preparation_created":
+                                    persist(preparation_id=data["preparation_id"],error=None)
+                                elif event=="summary":
+                                    summary.update(data["summary"])
+                                self.call_from_thread(self.prepare_progress,event,data)
+                            try:
+                                result=run_prepare(db,catalogs=catalogs,on_progress=progress,stop_event=self.stop_event,
+                                    mode="plan",settings=job["config"],job_id=jid,prep_id=job.get("preparation_id"))
+                                if result==130:
+                                    stopped=True
+                                    break
+                                prep=summary.get("preparation")
+                                saved=db.get_preparation(prep) if prep else None
+                                if result==0 and saved and saved["status"]=="READY":
+                                    persist(preparation_id=prep,status="READY",error=None)
+                                    completed+=1
+                                else:
+                                    raise ValueError("Plan incomplete")
+                            except ValueError as exc:
+                                persist(error=str(exc))
+                                errors.append(f"{jid}: {exc}")
+                            self.call_from_thread(self.poll_jobs,True)
+                    finally:
+                        db.close()
+            except Exception as exc:
+                errors.append(str(exc))
+            finally:
+                self.call_from_thread(self.pending_jobs_finished,completed,errors,stopped or self.stop_event.is_set(),len(pending))
+
+        def job_operation_started(self,jid,state):
+            self.active_job_id=jid
+            if state.startswith("START COLLECTION"):
+                self.all_collection_snapshot=None
+            self.query_one("#status",Static).update(f"{jid} / {state}")
+            self.update_pending_job_summary()
+
+        def pending_jobs_finished(self,completed,errors,stopped=False,total=0):
+            self.active_job_id=None
+            self.prepare_running=False
+            self.offline_operation=None
+            self.set_busy(False)
+            self.poll_jobs(force=True)
+            self.reload_member_summary()
+            self.query_one("#status",Static).update(f"JOB PLAN / {'STOPPED' if stopped else 'INCOMPLETE' if errors else 'READY'} / {completed}/{total} READY / {len(errors)} ERRORS")
+            for error in errors:
+                self.info(error,"warning")
+
+        def action_export_catalog(self):
+            if self.busy or self.catalog_running or self.active_run is not None or self.auth_check_running:
+                return
+            if not any(fields for _,_,fields in self.catalog_snapshot.values()):
+                self.info("CATALOG REQUIRED","warning")
+                return
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.offline_operation="EXPORT CATALOG"
+            self.set_busy(True)
+            self.export_catalog_worker(self.catalog_snapshot)
+
+        @work(thread=True,group="export-catalog",exclusive=True)
+        def export_catalog_worker(self,catalogs):
+            from oic_all_dim import export_catalog_excel,supervisor_lock
+            result=None
+            error=None
+            try:
+                with supervisor_lock():
+                    result=export_catalog_excel(catalogs,on_progress=lambda message:self.call_from_thread(
+                        self.catalog_export_progress,message),stop=self.stop_event.is_set)
+            except Exception as exc:
+                error=str(exc)
+            finally:
+                self.call_from_thread(self.export_catalog_finished,result,error)
+
+        def catalog_export_progress(self,message):
+            self.query_one("#status",Static).update(message)
+
+        def export_catalog_finished(self,result,error):
+            self.offline_operation=None
+            self.set_busy(False)
+            label=f"EXPORT CATALOG / SAVED | {result['path']} | {result['sheets']} | Members without caption: {result.get('unmatched_members',0)}" if result else f"EXPORT CATALOG / {'STOPPED' if self.stop_event.is_set() else error} | Previous file retained"
+            self.query_one("#status",Static).update(label)
+            self.info(label,"success" if result else "error")
+
+        def resume_selected_item(self):
+            if self.busy or self.active_run is not None:
+                return
+            entry=self.selected_entry()
+            if not entry:
+                self.info("SELECT Q OR J","warning")
+            elif not entry[1]:
+                self.info("JOB PLAN REQUIRED","warning")
+            elif entry[0].startswith("J"):
+                self.action_start_collection(entry[0])
+            else:
+                self.resume_selected_query(entry[0])
+
+        def selection_file(self) -> Path:
+            return resolve_output_path(self.output_value()) / "applied_queries.json"
+
+        def select_category(self, code: str) -> None:
+            if code in QUERY_PROFILES:
+                self.selected_code = code
+
+        def on_select_changed(self, event: Select.Changed) -> None:
+            if event.select.id == "cube_select" and event.value in QUERY_PROFILES:
+                self.select_category(str(event.value))
+
+        def update_query_summary(self) -> None:
+            if not self.is_mounted:
+                return
+            from textual.widgets.option_list import Option
+            listing = self.query_one("#applied_query_list", OptionList)
+            with listing.prevent(OptionList.OptionHighlighted):
+                listing.clear_options()
+                for item in self.applied_queries:
+                    cfg = item["query"]
+                    label = (f"{item['query_id']}  {cfg['code']}/{cfg.get('cube_type','FY')}"
+                             f"  {cfg['cube']}  X:{len(cfg['x'])} Y:{len(cfg['y'])}"
+                             f" V:{len(cfg['measures'])}  W:{cfg['workers']}  "
+                             f"{self.query_states.get(item['query_id'], 'PLANNED')}")
+                    listing.add_option(Option(label, id=item["query_id"]))
+                ready=[j for j in self.applied_jobs if j["status"]=="READY"]
+                for j in ready:
+                    listing.add_option(Option(self.job_label(j),id=j["job_id"]))
+                if self.applied_queries or ready:
+                    ids = [q["query_id"] for q in self.applied_queries]+[j["job_id"] for j in ready]
+                    listing.highlighted = ids.index(self.active_selection_id) if self.active_selection_id in ids else None
+            self.query_one("#applied_title", Static).update(
+                f"APPLIED — {len(self.applied_queries)} QUERY / {len(ready)} JOB")
+            self.refresh_selection_actions()
+
+        def query_config(self) -> dict:
+            if not self.applied_queries:
+                raise ValueError("Apply at least one query in Query Designer")
+            return validate_query(dict(self.applied_queries[0]["query"]))
+
+        def _write_applied_list(self, entries: list[dict]) -> None:
+            path = self.selection_file()
+            with applied_list_write_lock(path):
+                envelope, legacy = read_applied_queries(path)
+                # This helper is only used for changes initiated from the App;
+                # refuse to overwrite if the on-disk revision moved.
+                if (self.selection_revision is not None
+                        and path.exists()
+                        and envelope["revision"] != self.selection_revision):
+                    raise ValueError("Applied List changed in Designer; refresh and retry")
+                envelope["queries"] = entries
+                save_applied_queries(path, envelope, backup_legacy=legacy)
+            self.applied_queries = entries
+            self.selection_revision = envelope["revision"]
+            self.update_query_summary()
+
+        def manage_applied(self, action: str, item_id=None) -> None:
+            if self.active_run is not None:
+                self.info("Cannot edit applied list during collection.", "warning")
+                return
+            listing = self.query_one("#applied_query_list", OptionList)
+            selected = listing.highlighted_option
+            item_id=item_id or (selected.id if selected else None)
+            if item_id is None:
+                self.info("Select an Applied Query first.", "warning")
+                return
+            if self.busy:
+                return
+            if item_id.startswith("J"):
+                self.manage_job(item_id,action)
+                return
+            if action=="edit":
+                self.info("Use QUERY DESIGNER for Q items","warning")
+                return
+            path = self.selection_file()
+            try:
+                with applied_list_write_lock(path):
+                    envelope, legacy = read_applied_queries(path)
+                    entries = envelope["queries"]
+                    index = next((i for i, item in enumerate(entries)
+                                  if item["query_id"] == item_id), -1)
+                    if index < 0:
+                        raise ValueError("Applied Query changed; select it again")
+                    if action == "remove":
+                        entries.pop(index)
+                    elif action in ("up", "down"):
+                        other = index + (-1 if action == "up" else 1)
+                        if not 0 <= other < len(entries):
+                            return
+                        entries[index], entries[other] = entries[other], entries[index]
+                    else:
+                        raise ValueError("Unknown Applied Query action")
+                    save_applied_queries(path, envelope, backup_legacy=legacy)
+                self.applied_queries = envelope["queries"]
+                self.selection_revision = envelope["revision"]
+                self.applied_config = (self.applied_queries[-1]["query"]
+                                       if self.applied_queries else None)
+                self.update_query_summary()
+                self.info(f"Applied Query {item_id}: {action}", "success")
+            except (OSError, ValueError, TimeoutError) as exc:
+                self.info(f"Cannot edit Applied List: {exc}", "warning")
+
+        def poll_applied_selection(self) -> None:
+            self.poll_jobs()
+            path = self.selection_file()
+            if not path.is_file():
+                return
+            try:
+                envelope, legacy = read_applied_queries(path)
+                revision = envelope["revision"]
+                if revision == self.selection_revision:
+                    return
+                entries = envelope["queries"]
+            except (ValueError, TypeError, KeyError, OSError) as exc:
+                message = str(exc)
+                if getattr(self, "_applied_last_error", None) != message:
+                    self._applied_last_error = message
+                    self.info(f"Applied List cannot be read: {message}", "warning")
+                return
+            self._applied_last_error = None
+            self.applied_queries = entries
+            self.applied_config = entries[-1]["query"] if entries else None
+            self.selection_revision = revision
+            self.update_query_summary()
+            if legacy:
+                self.info(
+                    f"Loaded {len(entries)} legacy Applied Queries. "
+                    "Original file will be backed up and upgraded on next edit/APPLY.",
+                    "warning",
+                )
+            else:
+                self.info(f"Applied Query List updated: {len(entries)} queries.", "success")
+
+
+        # oic_collector.py
+        # Replace OICApp.open_query_designer() inside launch_terminal_ui().
+
+        def open_query_designer(self) -> None:
+            if self.busy or self.catalog_running:
+                return
+            if sys.platform != "win32":
+                self.info(
+                    "Dedicated Query Designer requires Windows.",
+                    "error",
+                )
+                return
+
+            from oic_parallel_collector import launch_terminal_window
+
+            selection = self.selection_file().resolve()
+            lock_path = selection.with_suffix(".lock")
+
+            # Prevent opening another instance when the existing
+            # Query Designer process is still active.
+
+            if lock_path.exists():
+                try:
+                    pid = int(
+                        lock_path.read_text(
+                            encoding="ascii"
+                        ).strip()
+                    )
+
+                    import ctypes
+
+                    process_handle = ctypes.windll.kernel32.OpenProcess(
+                        0x1000,
+                        False,
+                        pid,
+                    )
+
+                    if process_handle:
+                        ctypes.windll.kernel32.CloseHandle(
+                            process_handle
+                        )
+
+                        self.info(
+                            "Query Designer is already open.",
+                            "warning",
+                        )
+                        return
+
+                except (OSError, ValueError):
+                    pass
+
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.info(
+                        f"Cannot clear stale Designer lock: {exc}",
+                        "error",
+                    )
+                    return
+
+            try:
+                selection.parent.mkdir(
+                    parents=True,
+                    exist_ok=True,
+                )
+
+                python_path = str(
+                    Path(sys.executable).resolve()
+                )
+
+                script_path = str(
+                    Path(__file__).resolve()
+                )
+
+                designer_command = [
+                    python_path,
+                    script_path,
+                    "--designer",
+                    "--selection-file",
+                    str(selection),
+                    "--category",
+                    self.selected_code,
+                ]
+
+                mode = launch_terminal_window(
+                    [designer_command],
+                    title="OIC | Query Designer",
+                    cwd=BASE_DIR,
+                    tab_titles=["OIC | Query Designer"],
+                    keep_open=False,
+                    maximized=True,
+                )
+
+                self.info(
+                    f"Query Designer opened via {mode}.",
+                    "success",
+                )
+
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.info(
+                    f"Query Designer launch failed: {exc}",
+                    "error",
+                )
+
+        def action_prepare_all_dimensions(self, mode="members") -> None:
+            if self.auth_check_running:
+                self.info("Session validation in progress; retry after validation.", "warning")
+                return
+            if (self.busy or self.prepare_running or self.catalog_running or
+                    self.active_run is not None or self.query_one("#export_verified_catalog", Button).disabled):
+                self.info("Another operation is running.", "warning")
+                return
+            missing = [key for key, (profile, catalog, fields) in self.catalog_snapshot.items()
+                       if profile["availability"] != "NOT_AVAILABLE" and
+                       (profile["availability"] != "AVAILABLE" or not catalog.get("web_scope_ready") or not fields)]
+            if len(self.catalog_snapshot) != len(QUERY_PROFILES) * len(CUBE_TYPES) or missing:
+                self.info("GetStructure catalog missing; use REFRESH CATALOGS: " + ", ".join(missing), "warning")
+                return
+            cookie, token = self.cookie_value(), self.token_value()
+            try:
+                # The curl benchmark/extraction clients read the same existing
+                # .env. Persist the current UI credentials before the handoff.
+                if mode!="plan":
+                    self.save_credentials()
+                self.last_env_signature = env_signature()
+                self.dirty = False
+            except OSError:
+                self.info("Cannot save credentials for PREPARE.", "error")
+                return
+            self.cancel_auth_timer()
+            self.prepare_running = True
+            self.prepare_unresolved = 0
+            if mode!="plan":
+                self.auth_operation = "VALID"
+            self.refresh_auth_cards()
+            self.stop_event.clear()
+            self.set_busy(True)
+            self.query_one("#progress", ProgressBar).update(total=1, progress=0)
+            self.query_one("#status", Static).update("PREPARING / Reusing saved catalog")
+            self.prepare_mode=mode
+            self.prepare_dimensions_worker(self.catalog_snapshot, cookie, token, mode)
+
+        @work(thread=True, group="prepare-all-dimensions", exclusive=True)
+        def prepare_dimensions_worker(self, catalogs, cookie, token, mode="members") -> None:
+            client = None
+            result = 1
+            error = None
+            failed = False
+            try:
+                from oic_all_dim import (prepare_from_collector, authentication_lock,
+                                         credential_values, publish_credentials, CollectionError, log)
+                # Use the existing native curl discovery client; it publishes credentials under the shared lock.
+                # Plan-only mode remains fully offline.
+                result = prepare_from_collector(catalogs, client,
+                    lambda event, **data: self.call_from_thread(self.prepare_progress, event, data),
+                    self.stop_event,mode=mode)
+            except Exception as exc:
+                failed = True
+                error = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__
+            finally:
+                try:
+                    if client is not None:
+                        client.close()
+                finally:
+                    self.call_from_thread(self.prepare_finished, result, error, failed)
+
+        def prepare_progress(self, event, data) -> None:
+            if event=="preparation_created":
+                self.info(f"{data['job_id']} / PREPARATION SAVED")
+            elif event=="activity":
+                self.info(data["message"])
+            elif event == "auth_credentials":
+                if (data["token"], data["cookie"]) != (self.last_token_value, self.last_cookie_value):
+                    self.collection_auth_updated(data["token"], data["cookie"], False)
+            elif event == "auth_status":
+                state = data["state"]
+                if state != self.auth_operation:
+                    self.auth_operation = state
+                    if state in ("REFRESHING", "RETRYING"):
+                        self.cookie_state = "CHECKING"
+                        self.cookie_message = data.get("operation", state)
+                    elif state == "ERROR":
+                        self.cookie_state = "ERROR"
+                        self.cookie_message = data.get("operation", state)
+                    elif state == "VALID":
+                        self.cookie_state = "VALID"
+                        self.cookie_message = "Session active"
+                    self.refresh_auth_cards()
+            elif event == "inventory_snapshot":
+                self.member_inventory = data["snapshot"]
+                self.update_member_summary()
+            elif event == "inventory":
+                if data["prep"] != self.member_inventory.get("prep"):
+                    return
+                cube = self.member_inventory["cubes"].get(data["cube"])
+                if cube is not None:
+                    cube["hierarchies"][data["hierarchy"]] = data["checkpoint"]
+                    self.update_member_summary()
+            elif event == "log":
+                self.info(data["message"])
+            elif event == "phase":
+                self.query_one("#status", Static).update(
+                    f"PREPARING / {data.get('cube', '')} / {data['phase']} / {data.get('detail', '')}")
+            elif event == "cube":
+                if "total" in data and data["total"] is not None:
+                    self.query_one("#progress", ProgressBar).update(total=max(1,data["total"]), progress=data.get("done",0))
+                elif "done" in data:
+                    self.query_one("#progress", ProgressBar).update(progress=data["done"])
+            elif event == "plan_job":
+                self.query_one("#progress", ProgressBar).update(total=max(1,data["total"]),progress=data["index"]-1)
+                self.query_one("#status", Static).update(
+                    f"PREPARING / {data['cube']} / REQUEST PLAN {data['index']}/{data['total']}")
+            elif event == "summary":
+                summary=data["summary"]
+                self.prepare_unresolved = summary.get("unresolved_fields", 0)
+                self.info(f"WEB FIELDS UNRESOLVED: {self.prepare_unresolved:,}", "warning" if self.prepare_unresolved else "info")
+                if "recovered_requests" in summary:
+                    self.info(f"RECOVERY | {summary['recovered_requests']} requests requeued | {summary.get('requests',{}).get('FAILED',{}).get('requests',0)} terminal failures remain")
+                self.info(f"PREPARE SUMMARY | Members {summary.get('discovered_members',0):,} | Jobs {summary.get('jobs',0):,} | Requests {sum(v.get('requests',0) for v in summary.get('requests',{}).values()):,} | Cells {summary.get('coverage',{}).get('planned',0):,}")
+
+        def prepare_finished(self, result, error, failed=False) -> None:
+            self.prepare_running = False
+            self.set_busy(False)
+            status = "FAILED" if failed else "READY" if result == 0 else "STOPPED" if result == 130 else "INCOMPLETE"
+            operation="REFRESH MEMBER" if getattr(self,"prepare_mode","members")=="members" else "JOB PLAN"
+            label = ("INVENTORY READY" if operation=="REFRESH MEMBER" else "COLLECTION READY") if status=="READY" else operation+" "+status
+            if status == "READY" and self.prepare_unresolved:
+                label += f" / EXECUTABLE WEB FIELDS ONLY / UNRESOLVED {self.prepare_unresolved:,}"
+            self.query_one("#status", Static).update(label)
+            self.info(label + (f" / {error}" if error else ""),
+                      "success" if status=="READY" else "error" if failed else "warning")
+            if status=="READY":
+                self.query_one("#progress", ProgressBar).update(total=1,progress=1)
+            # Benchmarks may have renewed the shared .env. Adopt the persisted
+            # credentials through the existing watcher (no catalog reload).
+            self.watch_env_file()
+            self.reload_member_summary()
+            if failed and error and error.startswith(("AUTH_COOKIE_EXPIRED", "ACCESS_DENIED", "AUTH_TOKEN_EXPIRED", "AUTH_ENDPOINT_ERROR")):
+                self.auth_operation = "ERROR"
+                self.cookie_state = "SESSION_EXPIRED" if error.startswith("AUTH_COOKIE_EXPIRED") else "NOT CHECKED"
+                self.cookie_message = "Edit Cookie before retrying"
+            elif self.auth_operation in ("REFRESHING", "RETRYING"):
+                self.auth_operation = "IDLE"
+                self.cookie_state = "NOT CHECKED"
+                self.cookie_message = "Edit Cookie before retrying"
+            self.refresh_auth_cards()
+
+        def reload_member_summary(self) -> None:
+            try:
+                import sqlite3
+                from oic_all_dim_prepare import inventory_summary
+                path=BASE_DIR/"output"/"oic_all_dim"/"oic.db"
+                if path.is_file():
+                    conn=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+                    try:
+                        conn.row_factory=sqlite3.Row
+                        conn.execute("BEGIN")
+                        self.member_inventory=inventory_summary(conn,self.catalog_snapshot)
+                    finally:
+                        conn.close()
+                else:
+                    self.member_inventory=inventory_summary(None,self.catalog_snapshot)
+            except Exception as exc:
+                self.member_inventory = {"prep": None, "cubes": {}, "error": f"{type(exc).__name__}: {exc}"}
+            self.update_member_summary()
+
+        def update_member_summary(self) -> None:
+            self.update_catalog_summary()
+
+        def update_catalog_summary(self) -> None:
+            from rich.table import Table
+            from rich import box
+            totals=dict(total=0,verified=0,mapped=0,unverified=0,unsupported=0,selectable=0)
+            saved=expected=done=hierarchies=counted=partial=failed=ready=available=0
+            views=measures=unresolved_views=unresolved_measures=0
+            snapshot=self.member_inventory
+            mode,narrow=getattr(self,"_ui_layout",("standard",False))
+            matrix=Table(box=box.SQUARE,expand=True,padding=(0,0) if narrow else (0,1),
+                         show_header=True,show_lines=mode=="expanded",header_style="bold #91d1e3",border_style="#304352")
+            matrix.add_column("Insurance Type",ratio=2,overflow="fold")
+            for kind in CUBE_TYPES:
+                matrix.add_column(year_labels[kind],ratio=2,overflow="fold")
+            for code in QUERY_PROFILES:
+                cells=[]
+                for kind in CUBE_TYPES:
+                    key=f"{code}/{kind}"
+                    profile,catalog,_=self.catalog_snapshot.get(key,({}, {}, []))
+                    status=profile.get("availability","UNKNOWN")
+                    self.catalog_statuses[key]=status
+                    available+=status=="AVAILABLE"
+                    inventory=snapshot.get("cubes",{}).get(key,{})
+                    if status=="NOT_AVAILABLE":
+                        cells.append(Text("UNAVAILABLE",style="#8599a5"))
+                        continue
+                    if not catalog.get("web_scope_ready"):
+                        cells.append(Text("CATALOG REQUIRED" if status=="AVAILABLE" else "UNKNOWN",style="#dfbf86"))
+                        continue
+                    summary=catalog_verification_summary(catalog)
+                    views+=catalog.get("view_count",0)
+                    measures+=catalog.get("data_count",0)
+                    for k in totals:
+                        totals[k]+=summary[k]
+                    states=list(inventory.get("hierarchies",{}).values())
+                    n=inventory.get("total")
+                    complete=sum(v["status"] in ("COMPLETE","EMPTY") for v in states)
+                    saved+=sum(v["saved"] for v in states)
+                    expected+=sum(v["expected"] for v in states if v["expected"] is not None)
+                    done+=complete
+                    hierarchies+=n or 0
+                    counted+=sum(v["expected"] is not None for v in states)
+                    partial+=sum(v["status"]=="PARTIAL" for v in states)
+                    failed+=sum(v["status"]=="FAILED" or bool(v.get("error")) for v in states)
+                    unresolved_views+=inventory.get("unresolved_views",0)
+                    unresolved_measures+=inventory.get("unresolved_measures",0)
+                    ready+=bool(n and complete==n and not inventory.get("unresolved_views",0))
+                    h=f"{complete}/{n}" if n is not None and not snapshot.get("error") else "—"
+                    cells.append(Text.assemble((f"Fields {summary['verified']}/{summary['total']}","#91d1e3"),
+                                               "\n" if mode=="expanded" or narrow else " | ",
+                                               (f"Hierarchies {h}","#79c7aa" if n and complete==n else "#dfbf86")))
+                matrix.add_row(category_labels.get(code,code),*cells)
+            coverage=100*totals["verified"]/totals["total"] if totals["total"] else 0
+            self.query_one("#catalog_status",Static).update(Text(
+                f"FIELD CATALOG / GETSTRUCTURE\nCUBES {available}/{len(QUERY_PROFILES)*len(CUBE_TYPES)} | FIELDS {totals['total']:,} | VERIFIED {totals['verified']:,} ({coverage:.2f}%)\n"
+                f"MAPPED {totals['mapped']:,} | UNVERIFIED {totals['unverified']:,} | UNSUPPORTED {totals['unsupported']:,}\n"
+                f"VIEWS {views:,} | MEASURES {measures:,} | SELECTABLE {totals['selectable']:,}"))
+            if snapshot.get("error"):
+                member_text="MEMBER INVENTORY / SUMMARY UNAVAILABLE | "+str(snapshot["error"])
+            else:
+                source="LOCAL" if snapshot.get("prep") else "MULTI-PREPARATION" if any(c.get("source_preparation") for c in snapshot.get("cubes",{}).values()) else "NOT PREPARED"
+                member_text=(f"MEMBER INVENTORY / {source}\nMEMBERS {saved:,} / {expected:,} COUNTED | HIERARCHIES {done}/{hierarchies}\n"
+                             f"COUNTS {counted}/{hierarchies} | PARTIAL {partial} | FAILED {failed} | READY CUBES {ready}/{available}\n"
+                             f"UNRESOLVED VIEWS {unresolved_views:,} | MEASURES {unresolved_measures:,}")
+            self.query_one("#member_status",Static).update(Text(member_text))
+            self.query_one("#cube_matrix",Static).update(matrix)
+
+        def start_catalog_workflow(self,mode):
+            if self.busy or self.active_run is not None or self.catalog_running or self.auth_check_running:
+                self.info("Another operation is running.","warning")
+                return
+            self.save_credentials()
+            self.cancel_auth_timer()
+            self.stop_event.clear()
+            self.catalog_running=True
+            self.set_busy(True)
+            self.catalog_workflow_worker(mode,self.cookie_value(),self.token_value())
+
+        @work(thread=True,group="catalog-workflow",exclusive=True)
+        def catalog_workflow_worker(self,mode,cookie,token):
+            client=None
+            errors=[]
+            snapshot=None
+            try:
+                from oic_verify_fields import OICClient as VerifyClient, verify_saved_catalog, safe_error
+                from oic_all_dim import ensure_shared_auth,recover_session,needs_auth_recovery,credential_values
+                cookie,token=ensure_shared_auth("AH",self.stop_event.is_set)
+                client=VerifyClient(cookie,token)
+                client.shared_auth=True
+                client.auth_stop=self.stop_event.is_set
+                for phase in (("catalog","verify") if mode=="all" else (mode,)):
+                    for code in QUERY_PROFILES:
+                        for kind in CUBE_TYPES:
+                            if self.stop_event.is_set():
+                                return
+                            key=f"{code}/{kind}"
+                            while not self.stop_event.is_set():
+                                try:
+                                    if phase=="catalog":
+                                        self.call_from_thread(self.catalog_phase,"REFRESH CATALOG",key)
+                                        if jwt_info(client.token)["status"]!="VALID" or int(decode_jwt_payload(client.token).get("exp",0))<=time.time()+120:
+                                            client.refresh_token(code)
+                                        catalog=discover_fields(code,client.token,client.cookie,cube_type=kind)
+                                        current=load_web_catalog(code,kind)
+                                        self.call_from_thread(self.catalog_discovery_event,code,kind,current,None)
+                                        if any("incomplete XMLA metadata" in str(e) for e in catalog.get("errors",[])):
+                                            errors.append(key+" incomplete metadata")
+                                    else:
+                                        self.call_from_thread(self.catalog_phase,"CHECK VERIFIED",key)
+                                        current=load_web_catalog(code,kind)
+                                        if not current.get("web_scope_ready"):
+                                            if cube_status(code,kind)["status"]=="NOT_AVAILABLE":
+                                                break
+                                            raise ValueError("Missing web catalog; refresh first")
+                                        current=verify_saved_catalog(client,code,kind,current,
+                                            stop=self.stop_event.is_set,
+                                            progress=lambda n,total: self.call_from_thread(self.catalog_field_progress,key,n,total) if n==total or n%25==0 else None)
+                                        self.call_from_thread(self.catalog_discovery_event,code,kind,current,None)
+                                except Exception as exc:
+                                    if self.stop_event.is_set():
+                                        return
+                                    if needs_auth_recovery(exc,client.token):
+                                        cookie,token=recover_session(self.stop_event.is_set)
+                                        client.close()
+                                        client=VerifyClient(cookie,token)
+                                        client.shared_auth=True
+                                        client.auth_stop=self.stop_event.is_set
+                                        continue
+                                    error=safe_error(exc,(cookie,token,client.cookie,client.token))
+                                    if cube_status(code,kind)["status"]=="NOT_AVAILABLE" and not any(x in error.upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
+                                        self.call_from_thread(self.info,key+" | NOT AVAILABLE","warning")
+                                        break
+                                    errors.append(key+": "+error[:180])
+                                    self.call_from_thread(self.catalog_discovery_event,code,kind,None,error[:180])
+                                    if any(x in error.upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
+                                        return
+                                break
+                    if errors:
+                        break
+                if mode in ("all","verify") and not self.stop_event.is_set() and not errors:
+                    try:
+                        export_verified_catalogs()
+                    except (OSError,ValueError) as exc:
+                        self.call_from_thread(self.info,"Local verification saved; bundle export failed: "+type(exc).__name__,"warning")
+            except Exception as exc:
+                errors.append(str(exc)[:180])
+            finally:
+                if client is not None:
+                    try:
+                        if client.token and (client.token!=token or client.cookie!=cookie) and not any(x in " ".join(errors).upper() for x in ("SESSION_EXPIRED","SESSION EXPIRED","HTTP 401","HTTP 403")):
+                            self.call_from_thread(self.collection_auth_updated,client.token,client.cookie,False)
+                    finally:
+                        client.close()
+                try:
+                    from oic_all_dim_prepare import load_all_catalogs
+                    snapshot=load_all_catalogs()
+                except Exception as exc:
+                    errors.append(str(exc)[:180])
+                self.call_from_thread(self.catalog_refresh_finished,snapshot,mode,errors)
+
+        def catalog_phase(self,phase,key):
+            self.query_one("#status",Static).update(f"{phase} / {key}")
+
+        def catalog_field_progress(self,key,n,total):
+            self.query_one("#status",Static).update(f"CHECK VERIFIED / {key} / {n}/{total}")
+            self.query_one("#progress",ProgressBar).update(total=max(1,total),progress=n)
+
+        def catalog_refresh_finished(self,snapshot,mode,errors):
+            if snapshot is not None:
+                self.catalog_snapshot=snapshot
+                self.field_catalog=snapshot["MV/FY"][1]
+            self.catalog_running=False
+            self.set_busy(False)
+            self.update_catalog_summary()
+            self.reload_member_summary()
+            status="STOPPED" if self.stop_event.is_set() else "INCOMPLETE" if errors else "READY"
+            self.query_one("#status",Static).update("CATALOG / "+status)
+            self.info("CATALOG / "+status+(" / "+"; ".join(errors) if errors else ""),
+                      "warning" if errors else "info")
+            if mode=="all" and status=="READY":
+                self.action_prepare_all_dimensions(mode="members")
+
+        def catalog_discovery_event(self,code,kind,catalog,error):
+            key=f"{code}/{kind}"
+            if error:
+                self.info(f"{key} refresh/verification failed: {error}","warning")
+                return
+            if catalog:
+                profile=dict(cube_profile(code,kind,discovery=True))
+                profile.update(code=code,cube_type=kind,availability=cube_status(code,kind)["status"])
+                profile["cube"]=catalog.get("cube") or profile["cube"]
+                profile["catalog"]=catalog.get("catalog") or profile["catalog"]
+                self.catalog_snapshot[key]=(profile,catalog,catalog["fields"])
+                self.update_catalog_summary()
+                summary=catalog_verification_summary(catalog)
+                self.info(f"{key}: VERIFIED {summary['verified']}/{summary['total']}; {summary['selectable']} selectable.","success")
+
+        # ====================================================
+        # SELECTED DATA EXTRACTION / WINDOW HANDOFF
+        # ====================================================
+
+        @staticmethod
+        def _batch_pid_alive(pid) -> bool:
+            try:
+                pid = int(pid)
+                if pid <= 0 or sys.platform != "win32":
+                    return False
+                import ctypes
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return False
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            except (TypeError, ValueError, OSError):
+                return False
+
+        def reconnect_active_batch(self) -> None:
+            root = resolve_output_path(self.output_value()).resolve() / "Runs"
+            if not root.is_dir():
+                return
+            runs = sorted((p for p in root.glob("*") if (p / "batch_config.json").is_file()),
+                          reverse=True)
+            self.last_run_path = runs[0] if runs else None
+            for path in runs:
+                manifest_path = path / "batch_manifest.json"
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if (manifest.get("status") in ("RUNNING", "STARTING", "STOPPING")
+                        and self._batch_pid_alive(manifest.get("pid"))):
+                    self.active_run = path
+                    self.last_run_path = path
+                    self.set_busy(True)
+                    self.query_one("#collection_metrics",Static).update("CUSTOM QUERY BATCH | Per-worker details in worker terminals")
+                    self.info(f"Reconnected to active batch: {path.name}", "success")
+                    self.poll_selected_run()
+                    return
+
+        def _launch_batch_process(self, path: Path) -> None:
+            script = BASE_DIR / "oic_parallel_collector.py"
+            if not script.is_file():
+                raise FileNotFoundError(str(script))
+            logfile = path / "batch.log"
+            with logfile.open("a", encoding="utf-8") as handle:
+                self.batch_process = subprocess.Popen(
+                    [sys.executable, str(script), "--batch-run", str(path)],
+                    cwd=str(BASE_DIR),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    close_fds=True,
+                )
+            self.active_run = path
+            self.last_run_path = path
+            self.stop_event.clear()
+            for name in ("token","cookie","output"):
+                self.query_one("#"+name,Input).disabled=True
+            for name in ("save","reload","clear_token","clear_cookie"):
+                self.query_one("#"+name,Button).disabled=True
+            self.query_one("#start", Button).disabled = True
+            self.query_one("#stop", Button).disabled = False
+            self.set_busy(True)
+            self.query_one("#collection_metrics",Static).update("CUSTOM QUERY BATCH | Per-worker details in worker terminals")
+            self.query_one("#status", Static).update("STARTING / " + path.name)
+
+        def start_selected_query(self) -> None:
+            if self.busy or self.catalog_running:
+                return
+            if self.active_run is not None:
+                self.info("A batch is active. Stop or finish it before restarting.", "warning")
+                return
+            if not self.applied_queries:
+                self.info("APPLY at least one query before START.", "warning")
+                return
+            try:
+                self.save_credentials()
+                root = resolve_output_path(self.output_value()).resolve()
+                run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+                path = root / "Runs" / run_id
+                path.mkdir(parents=True, exist_ok=False)
+                entries = []
+                from oic_parallel_collector import write_json
+                for item in self.applied_queries:
+                    qid = item["query_id"]
+                    config = dict(validate_query(item["query"]))
+                    plan = dict(item["task_plan"])
+                    if plan.get("query_hash") != query_hash(config):
+                        raise ValueError(f"{qid} changed after APPLY; re-apply to plan tasks")
+                    config["run_id"] = run_id
+                    config["created_at"] = datetime.now(timezone.utc).isoformat()
+                    config["output_root"] = str(root)
+                    qdir = path / qid
+                    qdir.mkdir()
+                    write_json(qdir / "query_config.json", config)
+                    write_json(qdir / "task_plan.json", plan)
+                    entries.append(dict(query_id=qid, code=config["code"],
+                                        cube_type=config.get("cube_type", "FY"),
+                                        cube=config["cube"], workers=config["workers"],
+                                        status="PENDING"))
+                write_json(path / "batch_config.json", {
+                    "run_id": run_id, "output_root": str(root),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "queries": entries,
+                })
+                self._launch_batch_process(path)
+                self.info(f"Batch started: {run_id} / {len(entries)} queries.", "success")
+            except Exception as exc:
+                self.active_run = None
+                self.info(f"Cannot start batch: {type(exc).__name__}: {exc}", "error")
+
+        def resume_selected_query(self,qid=None) -> None:
+            if self.busy or self.catalog_running or self.query_one("#export_verified_catalog", Button).disabled:
+                return
+            if self.active_run is not None:
+                self.info("Stop or finish the active batch before RESUME.", "warning")
+                return
+            root = resolve_output_path(self.output_value()).resolve()
+            runs_dir = root / "Runs"
+            eligible = sorted((p for p in runs_dir.glob("*")
+                               if (p / "batch_config.json").is_file()),
+                              reverse=True) if runs_dir.is_dir() else []
+            if qid:
+                matches=[]
+                for candidate in eligible:
+                    try:
+                        config=json.loads((candidate/"batch_config.json").read_text(encoding="utf-8"))
+                        if any(q.get("query_id")==qid for q in config.get("queries",[])):
+                            matches.append(candidate)
+                    except (OSError,ValueError,TypeError):
+                        continue
+                eligible=matches
+            path = self.last_run_path if self.last_run_path in eligible else (eligible[0] if eligible else None)
+            if path is None:
+                self.info("No previous batch to resume.", "warning")
+                return
+            manifest = json.loads((path / "batch_manifest.json").read_text(
+                encoding="utf-8")) if (path / "batch_manifest.json").is_file() else {}
+            if (manifest.get("status") in ("RUNNING", "STARTING", "STOPPING")
+                    and self._batch_pid_alive(manifest.get("pid"))):
+                self.info("That batch is still running; do not launch duplicate workers.", "warning")
+                return
+            if manifest.get("status") == "COMPLETED":
+                self.info("The previous batch is already complete.", "warning")
+                return
+            try:
+                (path / "stop.flag").unlink(missing_ok=True)
+                (path / "force_stop.flag").unlink(missing_ok=True)
+                self._launch_batch_process(path)
+                self.info(f"Resuming batch {path.name} from saved chunks.", "success")
+            except Exception as exc:
+                self.active_run = None
+                self.info(f"RESUME failed: {exc}", "error")
+
+        def poll_selected_run(self) -> None:
+            if self.active_run is None:
+                return
+            manifest = {}
+            try:
+                manifest = json.loads((self.active_run / "batch_manifest.json").read_text(
+                    encoding="utf-8"))
+            except (FileNotFoundError, OSError, ValueError, TypeError):
+                pass
+            status = manifest.get("status", "STARTING")
+            items = manifest.get("queries", [])
+            query_states = {item["query_id"]: item.get("status", "PENDING")
+                            for item in items if item.get("query_id")}
+            if query_states != self.query_states:
+                self.query_states = query_states
+                self.update_query_summary()
+                completed = sum(value == "COMPLETED" for value in query_states.values())
+                self.query_one("#progress", ProgressBar).update(
+                    total=max(1, len(query_states)), progress=completed)
+            details = " / ".join(f"{q['query_id']}:{q.get('status','?')}"
+                                 for q in items[:5])
+            self.query_one("#status", Static).update(
+                f"BATCH {self.active_run.name} / {status} / {details}"[:190])
+            process_failed = (
+                self.batch_process is not None and
+                self.batch_process.poll() is not None and
+                status not in ("COMPLETED", "PARTIAL", "FAILED", "STOPPED")
+            )
+            if (self.batch_process is None and
+                    status in ("RUNNING", "STARTING", "STOPPING") and
+                    manifest.get("pid") and
+                    not self._batch_pid_alive(manifest.get("pid"))):
+                process_failed = True
+            if process_failed:
+                status = "FAILED"
+                self.info(f"Batch supervisor exited unexpectedly. See {self.active_run / 'batch.log'}", "error")
+            if status in ("COMPLETED", "PARTIAL", "FAILED", "STOPPED"):
+                self.info(f"Batch ended: {self.active_run.name} / {status}.", "success" if status == "COMPLETED" else "warning")
+                self.active_run = None
+                self.batch_process = None
+                self.set_busy(False)
+                self.query_one("#collection_metrics",Static).update("WORKER SLOTS — | SPEED — | ETA —")
+
+    # ========================================================
+    # DEDICATED QUERY DESIGNER — same Textual framework, separate process.
+    # ========================================================
+
+    class OICQueryDesigner(App):
+        TITLE = "OIC | Query Designer"
+        SUB_TITLE = "AH / FI / MR / MI / MV | FY / UY / AY"
+        BINDINGS = [
+            Binding("a", "field_to_x", "X / ROWS", show=False),
+            Binding("s", "field_to_y", "Y / COLUMNS", show=False),
+            Binding("d", "field_to_values", "VALUES", show=False),
+            Binding("escape", "cancel", "Cancel", show=True),
+        ]
+
+        CSS = button_style+"""
+        Screen {
+            background: #0D141B;
+            color: #DCE5EC;
+        }
+
+        Header, Footer {
+            background: #141E27;
+        }
+
+        #designer_root {
+            height: 1fr;
+            padding: 0 1;
+            overflow-y: auto;
+        }
+
+        #designer_title {
+            height: 3;
+            background: #141E27;
+            padding: 1 2;
+            color: #9AB4C4;
+            text-style: bold;
+        }
+
+        #designer_header {
+            height: 3;
+        }
+
+        #designer_header Select {
+            width: 1fr;
+        }
+        #designer_cube { width: 15; }
+
+        #designer_status {
+            width: 2fr;
+            padding: 0 1;
+        }
+
+        #designer_panels {
+            height: 1fr;
+            min-height: 39;
+        }
+
+        #catalog_left {
+            width: 1fr;
+            margin-right: 1;
+            padding: 0 1;
+            border: solid #30404D;
+            background: #0D141B;
+        }
+
+        #query_right {
+            width: 1fr;
+            padding: 0 1;
+            border: solid #30404D;
+            background: #0D141B;
+        }
+
+        #catalog_search {
+            height: 3;
+        }
+
+        #catalog_tree {
+            height: 1fr;
+            overflow-y: auto;
+        }
+
+        #field_description {
+            height: 3;
+            color: #a8bac6;
+        }
+
+        .designer_section {
+            height: 1;
+            color: #9AB4C4;
+            text-style: bold;
+        }
+
+        .designer_axis {
+            height: 1fr;
+            min-height: 9;
+            margin-bottom: 0;
+        }
+
+        .designer_axis OptionList {
+            width: 1fr;
+            height: 1fr;
+            border: solid #30404D;
+            background: #141E27;
+        }
+
+        .designer_axis_actions {
+            width: 7;
+            height: 1fr;
+            margin-left: 1;
+        }
+
+        .designer_axis_actions Button {
+            width: 7;
+            min-width: 7;
+            height: 3;
+            min-height: 3;
+            padding: 0;
+            content-align: center middle;
+        }
+
+        #designer_add_controls {
+            height: 3;
+        }
+
+        #designer_add_controls Button {
+            min-width: 8;
+            margin-right: 1;
+        }
+
+        #designer_preview {
+            height: 5;
+            min-height: 3;
+            overflow-y: auto;
+            color: #b7c9d4;
+        }
+
+        #designer_settings {
+            height: 3;
+        }
+
+        #designer_settings Input {
+            width: 1fr;
+        }
+
+        #designer_settings Label {
+            width: auto;
+            padding: 1 1;
+        }
+
+        #designer_footer {
+            height: 3;
+        }
+
+        #designer_footer Button {
+            margin-right: 1;
+        }
+        #duplicate_confirm { background: #534635; }
+        #duplicate_cancel { background: #4A3038; }
+
+        #designer_add_controls Button { width: 1fr; }
+        #designer_footer { align: right middle; }
+        #designer_footer Button { width: auto; min-width: 14; }
+        #designer_apply { min-width: 18; }
+        .narrow_layout #designer_footer Button { width: 1fr; min-width: 6; }
+        .compact_layout #designer_title { height: 1; padding: 0 1; }
+        .compact_layout #designer_root { padding: 0; }
+        .narrow_layout #designer_panels { layout: vertical; height: auto; }
+        .narrow_layout #catalog_left { width: 1fr; height: 20; margin-right: 0; }
+        .narrow_layout #query_right { width: 1fr; height: auto; }
+        .narrow_layout .designer_axis { height: 9; }
+        .narrow_layout #designer_header { layout: vertical; height: auto; }
+        .narrow_layout #designer_header Select, .narrow_layout #designer_status { width: 1fr; }
+        .narrow_layout #designer_add_controls { layout: grid; grid-size: 3; grid-rows: 3; height: 6; }
+        .narrow_layout #designer_footer { layout: grid; grid-size: 2; grid-rows: 3; height: 9; }
+        .narrow_layout #designer_settings { height: 9; layout: grid; grid-size: 2; grid-rows: 3; }
+
+        Input {
+            background: #141E27;
+            color: #e5ebed;
+        }
+        """
+
+        def __init__(self):
+            super().__init__()
+            self.code = args.category if args.category in QUERY_PROFILES else "MV"
+            self.selection_path = Path(args.selection_file).resolve()
+            self.cube_type = "FY"
+            self.catalog = load_catalog(self.code, self.cube_type)
+            self.fields = {}
+            self.chosen = {"x": [], "y": [], "measures": []}
+            self.by_category = {}
+            self.highlighted_id = None
+            self.pending_duplicate = None
+            self._changing_cube = False
+
+        def compose(self) -> ComposeResult:
+            from textual.widgets import OptionList
+
+            yield Header(show_clock=True)
+
+            with Vertical(id="designer_root"):
+                yield Static(
+                    "OIC QUERY DESIGNER   /   X = ROWS   •   Y = COLUMNS",
+                    id="designer_title",
+                )
+
+                with Horizontal(id="designer_header"):
+                    yield Select(
+                        [
+                            (f"{code} — {profile['name']}", code)
+                            for code, profile in QUERY_PROFILES.items()
+                        ],
+                        value=self.code,
+                        allow_blank=False,
+                        id="designer_category",
+                    )
+
+                    yield Select(
+                        [(f"{kind} / {status}", kind)
+                         for kind, status in cube_options(self.code)],
+                        value=self.cube_type, allow_blank=False,
+                        id="designer_cube",
+                    )
+                    yield Static(
+                        "CATALOG: CACHE",
+                        id="designer_status",
+                    )
+
+                with Horizontal(id="designer_panels"):
+
+                    with Vertical(id="catalog_left"):
+                        yield Static(
+                            "FIELD EXPLORER / OIC CAPTION",
+                            classes="designer_section",
+                        )
+
+                        yield Input(
+                            placeholder="Search CAPTION / GROUP / DATAFIELD / MDX",
+                            id="catalog_search",
+                        )
+
+                        yield Tree(
+                            "OIC FIELD CATALOG",
+                            id="catalog_tree",
+                        )
+
+                        yield Static(
+                            "A = ROWS / S = COLUMNS / D = VALUES",
+                            id="field_description",
+                        )
+
+                        with Horizontal(id="designer_add_controls"):
+                            yield Button(
+                                "+ X",
+                                id="add_to_x",
+                            )
+
+                            yield Button(
+                                "+ Y",
+                                id="add_to_y",
+                            )
+
+                            yield Button(
+                                "+ VALUES",
+                                id="add_to_values",
+                            )
+
+                            yield Button(
+                                "RELOAD",
+                                id="reload_designer_catalog",
+                            )
+                            yield Button(
+                                "VERIFY",
+                                id="verify_designer_field",
+                            )
+
+                    with Vertical(id="query_right"):
+
+                        yield Static(
+                            "X / ROWS (Axis1)",
+                            classes="designer_section",
+                        )
+
+                        with Horizontal(classes="designer_axis"):
+                            yield OptionList(
+                                id="designer_x",
+                                compact=True,
+                                markup=False,
+                            )
+
+                            with Vertical(classes="designer_axis_actions"):
+                                yield Button("↑", id="x_up")
+                                yield Button("↓", id="x_down")
+                                yield Button("×", id="x_remove")
+
+                        yield Static(
+                            "Y / COLUMNS (Axis0)",
+                            classes="designer_section",
+                        )
+
+                        with Horizontal(classes="designer_axis"):
+                            yield OptionList(
+                                id="designer_y",
+                                compact=True,
+                                markup=False,
+                            )
+
+                            with Vertical(classes="designer_axis_actions"):
+                                yield Button("↑", id="y_up")
+                                yield Button("↓", id="y_down")
+                                yield Button("×", id="y_remove")
+
+                        yield Static(
+                            "VALUES / MEASURES",
+                            classes="designer_section",
+                        )
+
+                        with Horizontal(classes="designer_axis"):
+                            yield OptionList(
+                                id="designer_values",
+                                compact=True,
+                                markup=False,
+                            )
+
+                            with Vertical(classes="designer_axis_actions"):
+                                yield Button("↑", id="value_up")
+                                yield Button("↓", id="value_down")
+                                yield Button("×", id="value_remove")
+
+                        yield Static(
+                            "FILTERS: Not supported without validated mappings",
+                            classes="designer_section",
+                        )
+
+                        with Horizontal(id="designer_settings"):
+                            yield Label("WORKERS")
+
+                            yield Input(
+                                value="4",
+                                id="designer_workers",
+                                type="integer",
+                            )
+
+                            yield Label("X CHUNK")
+
+                            yield Input(
+                                value="1",
+                                id="designer_x_chunk",
+                                type="integer",
+                            )
+
+                            yield Label("Y CHUNK")
+
+                            yield Input(
+                                value="20",
+                                id="designer_y_chunk",
+                                type="integer",
+                            )
+
+                        yield Static(
+                            "QUERY PREVIEW / LOCAL ONLY",
+                            classes="designer_section",
+                        )
+
+                        yield Static(
+                            "Choose mapped fields, then Preview.",
+                            id="designer_preview",
+                        )
+
+                with Horizontal(id="designer_footer"):
+                    yield Button(
+                        "PREVIEW",
+                        id="designer_preview_button",
+                    )
+
+                    yield Button(
+                        "APPLY SELECTION",
+                        id="designer_apply",
+                        variant="success",
+                    )
+
+                    yield Button(
+                        "ADD ANYWAY",
+                        id="duplicate_confirm",
+                    )
+                    yield Button(
+                        "CANCEL DUPLICATE",
+                        id="duplicate_cancel",
+                    )
+                    yield Button(
+                        "CLOSE DESIGNER",
+                        id="designer_cancel",
+                    )
+
+            yield Footer()
+
+        def on_resize(self,event):
+            if self.is_mounted:
+                apply_ui_layout(self,event.size.width,event.size.height)
+
+        def on_mount(self) -> None:
+            apply_ui_layout(self,self.size.width,self.size.height)
+            self.selection_path.parent.mkdir(parents=True, exist_ok=True)
+            self.selection_path.with_suffix(".lock").write_text(
+                str(os.getpid()), encoding="ascii")
+            self.query_one("#duplicate_confirm", Button).display = False
+            self.query_one("#duplicate_cancel", Button).display = False
+            self._restore_previous_selection()
+            self.update_catalog(self.code, self.cube_type)
+
+        def on_unmount(self) -> None:
+            lock = self.selection_path.with_suffix(".lock")
+            try:
+                if lock.read_text(encoding="ascii") == str(os.getpid()):
+                    lock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        def _restore_previous_selection(self) -> None:
+            try:
+                envelope, _ = read_applied_queries(self.selection_path)
+                items = envelope["queries"]
+                if not items:
+                    return
+                previous = validate_query(items[-1]["query"])
+                if int(previous.get("schema_version", 1)) != SCHEMA_VERSION:
+                    return
+                self.code = previous["code"]
+                self.cube_type = previous.get("cube_type", "FY")
+                self.by_category[(self.code, self.cube_type)] = {
+                    axis: list(previous["selection_ids"].get(axis, []))
+                    for axis in self.chosen
+                }
+                self._changing_cube = True
+                self.query_one("#designer_category", Select).value = self.code
+                control = self.query_one("#designer_cube", Select)
+                control.set_options([(f"{kind} / {status}", kind)
+                                     for kind, status in cube_options(self.code)])
+                control.value = self.cube_type
+                self._changing_cube = False
+                for name, key in (("workers", "designer_workers"),
+                                  ("x_chunk", "designer_x_chunk"),
+                                  ("y_chunk", "designer_y_chunk")):
+                    self.query_one("#" + key, Input).value = str(previous[name])
+            except (OSError, ValueError, TypeError, KeyError):
+                self._changing_cube = False
+
+        def update_catalog(self, code: str, cube_type: str | None = None) -> None:
+            self.code = code
+            self.cube_type = cube_type or self.cube_type
+            self.catalog = load_catalog(code, self.cube_type)
+            self.fields = {field["id"]: field for field in self.catalog["fields"]}
+            previous = self.by_category.get((code, self.cube_type), {})
+            self.chosen = {
+                axis: [item for item in previous.get(axis, [])
+                       if item in self.fields and
+                       self.fields[item].get("status") in ("MAPPED", "VERIFIED")]
+                for axis in ("x", "y", "measures")
+            }
+            self.highlighted_id = None
+            self.refresh_tree()
+            self.refresh_layout()
+            availability = cube_status(code, self.cube_type)["status"]
+            summary = catalog_verification_summary(self.catalog)
+            self.query_one("#designer_status", Static).update(
+                f"CATALOG {code}/{self.cube_type}: {availability} | {self.catalog['source']} | "
+                f"VERIFIED {summary['verified']}/{summary['total']} "
+                f"({summary['coverage']:.2f}%) | MAPPED {summary['mapped']} | "
+                f"UNVERIFIED {summary['unverified']} | UNSUPPORTED {summary['unsupported']} | "
+                f"SELECTABLE {summary['selectable']}")
+
+        def on_select_changed(self, event: Select.Changed) -> None:
+            if self._changing_cube:
+                return
+            if event.select.id not in ("designer_category", "designer_cube"):
+                return
+            next_code = (str(event.value) if event.select.id == "designer_category"
+                         else self.code)
+            next_type = (str(event.value) if event.select.id == "designer_cube"
+                         else "FY" if next_code != self.code else self.cube_type)
+            if next_code not in QUERY_PROFILES or next_type not in CUBE_TYPES:
+                return
+            if (next_code, next_type) == (self.code, self.cube_type):
+                return
+            self.by_category[(self.code, self.cube_type)] = {
+                axis: list(value) for axis, value in self.chosen.items()
+            }
+            if next_code != self.code:
+                self._changing_cube = True
+                select = self.query_one("#designer_cube", Select)
+                select.set_options([(f"{kind} / {status}", kind)
+                                    for kind, status in cube_options(next_code)])
+                select.value = next_type
+                self._changing_cube = False
+            self.update_catalog(next_code, next_type)
+            self.cancel_duplicate()
+
+        @work(thread=True, group="designer-discovery", exclusive=True)
+        def refresh_catalog_worker(self) -> None:
+            code, cube_type = self.code, self.cube_type
+            env = read_env()
+            try:
+                result = discover_fields(code, env.get("OIC_BEARER_TOKEN", ""),
+                                         env.get("OIC_COOKIE", ""),
+                                         cube_type=cube_type)
+                self.call_from_thread(self.catalog_refreshed, code, cube_type, result, None)
+            except Exception as exc:
+                self.call_from_thread(self.catalog_refreshed, code, cube_type, None, str(exc)[:200])
+
+        @work(thread=True, group="designer-verify", exclusive=True)
+        def verify_selected_field(self) -> None:
+            item = self.highlighted_id
+            field = self.fields.get(item)
+            if not field:
+                self.call_from_thread(self.show_error, "Select a field in the Tree first")
+                return
+            env = read_env()
+            code, cube_type = self.code, self.cube_type
+            try:
+                result = verify_field(code, cube_type, item,
+                                      env.get("OIC_BEARER_TOKEN", ""),
+                                      env.get("OIC_COOKIE", ""))
+                self.call_from_thread(
+                    self.field_verified, code, cube_type, result["caption"])
+            except Exception as exc:
+                self.call_from_thread(self.show_error, f"VERIFY FAILED: {exc}")
+
+        def field_verified(self, code: str, cube_type: str, caption: str) -> None:
+            if (code, cube_type) == (self.code, self.cube_type):
+                self.by_category[(code, cube_type)] = {
+                    axis: list(v) for axis, v in self.chosen.items()
+                }
+                self.update_catalog(code, cube_type)
+            self.query_one("#designer_preview", Static).update(
+                f"VERIFIED {code}/{cube_type}: {caption} — XMLA Execute successful")
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            if event.input.id == "catalog_search":
+                self.refresh_tree()
+
+        def refresh_tree(self) -> None:
+            search = (
+                self.query_one("#catalog_search", Input)
+                .value.casefold()
+                .strip()
+            )
+
+            tree = self.query_one("#catalog_tree", Tree)
+            tree.root.remove_children()
+
+            groups = {}
+            folders = {}
+            xmla_groups = {}
+            xmla_folders = {}
+
+            visible = 0
+
+            fields = self.catalog["fields"]
+
+            # Existing selectable OIC identifiers.
+            # Compare MDX identifiers, not display captions.
+            existing_mdx = {
+                (
+                    field["type"],
+                    str(field["mdx"]).strip().casefold(),
+                )
+                for field in fields
+                if field.get("source") == "GETSTRUCTURE"
+                and field.get("status") in ("MAPPED", "VERIFIED")
+                and field.get("mdx")
+            }
+
+            # Preserve the original OIC field order.
+            # Display additional XMLA fields after existing fields.
+            ordered_fields = sorted(
+                fields,
+                key=lambda field: (
+                    field.get("source") == "XMLA_DISCOVER"
+                ),
+            )
+
+            displayed_xmla = set()
+
+            for field in ordered_fields:
+                caption = field.get(
+                    "caption",
+                    field.get("display", ""),
+                )
+
+                field_type = field.get("type")
+                source = field.get("source")
+                status = field.get("status")
+                mdx = str(field.get("mdx") or "").strip()
+
+                details = field.get("details") or {}
+
+                is_xmla = source == "XMLA_DISCOVER"
+
+                # Hide duplicate XMLA identifiers when the same
+                # selectable identifier already exists in GetStructure.
+                if is_xmla and mdx:
+                    identifier = (
+                        field_type,
+                        mdx.casefold(),
+                    )
+
+                    if identifier in existing_mdx:
+                        continue
+
+                    if identifier in displayed_xmla:
+                        continue
+
+                # Preserve original OIC groups and folders.
+                group = field.get("group_dimension") or (
+                    "ข้อมูล"
+                    if field_type == "MEASURE"
+                    else "มุมมอง"
+                )
+
+                folder = field.get("dimension") or ""
+
+                xmla_folder = ""
+
+                if is_xmla:
+                    # Apply dynamically to all insurance categories
+                    # and all FY / UY / AY cubes.
+                    group = (
+                        "ข้อมูล"
+                        if field_type == "MEASURE"
+                        else "มุมมอง"
+                    )
+
+                    if field_type == "DIMENSION":
+                        # Extract the actual Dimension name.
+                        #
+                        # Example:
+                        # [DIM CT COUNTRY INS].[COUNTRY NAME EN]
+                        #
+                        # Folder:
+                        # DIM CT COUNTRY INS
+
+                        match = re.match(
+                            r"^\[((?:[^\]]|\]\])+)\]\.",
+                            mdx,
+                        )
+
+                        if match:
+                            xmla_folder = (
+                                match.group(1)
+                                .replace("]]", "]")
+                                .strip()
+                            )
+                        else:
+                            xmla_folder = (
+                                folder
+                                or details.get("DIMENSION_UNIQUE_NAME")
+                                or "OTHER DIMENSIONS"
+                            )
+
+                    elif field_type == "MEASURE":
+                        # Use the existing Measure Display Folder
+                        # when available.
+                        xmla_folder = (
+                            details.get("MEASURE_DISPLAY_FOLDER")
+                            or folder
+                            or ""
+                        )
+
+                # Search original captions, metadata, identifiers,
+                # and additional XMLA folders.
+                terms = " ".join(
+                    str(value or "")
+                    for value in (
+                        caption,
+                        group,
+                        folder,
+                        xmla_folder,
+                        mdx,
+                        source,
+                        details.get("DATAFIELD"),
+                        details.get("DATATABLE"),
+                    )
+                )
+
+                if search and search not in terms.casefold():
+                    continue
+
+                # Create the main OIC group.
+                if group not in groups:
+                    groups[group] = tree.root.add(
+                        group,
+                        expand=True,
+                    )
+
+                parent = groups[group]
+
+                # ============================================
+                # ADDITIONAL XMLA FIELDS
+                # ============================================
+
+                if is_xmla:
+                    if group not in xmla_groups:
+                        xmla_groups[group] = parent.add(
+                            "XMLA ADDITIONAL FIELDS",
+                            expand=bool(search),
+                        )
+
+                    parent = xmla_groups[group]
+
+                    if xmla_folder:
+                        folder_key = (
+                            group,
+                            xmla_folder,
+                        )
+
+                        if folder_key not in xmla_folders:
+                            xmla_folders[folder_key] = parent.add(
+                                xmla_folder,
+                                expand=bool(search),
+                            )
+
+                        parent = xmla_folders[folder_key]
+
+                # ============================================
+                # ORIGINAL OIC FIELDS
+                # ============================================
+
+                elif folder:
+                    folder_key = (
+                        group,
+                        folder,
+                    )
+
+                    if folder_key not in folders:
+                        folders[folder_key] = parent.add(
+                            folder,
+                            expand=True,
+                        )
+
+                    parent = folders[folder_key]
+
+                # ============================================
+                # FIELD STATUS
+                # ============================================
+
+                if status == "UNSUPPORTED":
+                    suffix = "  [UNSUPPORTED]"
+
+                elif status not in ("MAPPED", "VERIFIED"):
+                    suffix = "  [UNVERIFIED]"
+
+                else:
+                    suffix = ""
+
+                parent.add_leaf(
+                    caption + suffix,
+                    data=field["id"],
+                )
+
+                if is_xmla and mdx:
+                    displayed_xmla.add(
+                        (
+                            field_type,
+                            mdx.casefold(),
+                        )
+                    )
+
+                visible += 1
+
+            tree.root.expand()
+
+            self.query_one(
+                "#field_description",
+                Static,
+            ).update(
+                f"{visible} visible / "
+                f"{len(fields)} total"
+                " · A = ROWS / S = COLUMNS / D = VALUES"
+            )
+
+        def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
+            if event.control.id == "catalog_tree":
+                self.highlighted_id = event.node.data if isinstance(event.node.data, str) else None
+
+        def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+            if event.control.id != "catalog_tree":
+                return
+            item = event.node.data
+            if not isinstance(item, str) or item not in self.fields:
+                return
+            self.highlighted_id = item
+            field = self.fields[item]
+            if field["type"] == "MEASURE":
+                self.toggle_value(item)
+            else:
+                self.query_one("#field_description", Static).update(
+                    f"{field['caption']} · {field.get('status')} · "
+                    f"{field.get('mapping_reason', 'Select A=ROWS / S=COLUMNS')}"
+                )
+
+        def action_field_to_x(self) -> None:
+            self.move_field("x")
+
+        def action_field_to_y(self) -> None:
+            self.move_field("y")
+
+        def action_field_to_values(self) -> None:
+            if isinstance(self.focused, Input):
+                return
+
+            item = self.highlighted_id
+            field = self.fields.get(item)
+
+            if field and field["type"] == "MEASURE":
+                self.toggle_value(item)
+
+        def move_field(self, axis: str) -> None:
+            if isinstance(self.focused, Input):
+                return
+
+            item = self.highlighted_id
+            field = self.fields.get(item)
+
+            if not field or field["type"] != "DIMENSION":
+                return
+
+            if (
+                field.get("status") not in ("MAPPED", "VERIFIED")
+                or not field.get("mdx")
+            ):
+                self.show_error(
+                    f"{field['caption']}: "
+                    f"mapping not available ({field.get('status')}): "
+                    f"{field.get('mapping_reason', 'No verified MDX identifier')}"
+                )
+                return
+
+            if item in self.chosen[axis]:
+                return
+
+            for selected in self.chosen["x"] + self.chosen["y"]:
+                if (
+                    selected != item
+                    and self.fields[selected].get("mdx") == field["mdx"]
+                ):
+                    self.show_error(
+                        "The hierarchy is already selected "
+                        "under another display item"
+                    )
+                    return
+
+            other_axis = "y" if axis == "x" else "x"
+
+            if item in self.chosen[other_axis]:
+                self.chosen[other_axis].remove(item)
+                self.refresh_axis(other_axis)
+
+            self.chosen[axis].append(item)
+
+            if (
+                axis == "y"
+                and field["mdx"] == QUERY_PROFILES[self.code].get("year")
+                and self.query_one(
+                    "#designer_y_chunk",
+                    Input,
+                ).value == "20"
+            ):
+                self.query_one(
+                    "#designer_y_chunk",
+                    Input,
+                ).value = "1"
+
+            self.refresh_axis(
+                axis,
+                select_id=item,
+            )
+
+        def toggle_value(self, item: str) -> None:
+            field = self.fields.get(item)
+
+            if not field or field["type"] != "MEASURE":
+                return
+
+            if item in self.chosen["measures"]:
+                self.chosen["measures"].remove(item)
+
+            elif (
+                field.get("status") not in ("MAPPED", "VERIFIED")
+                or not field.get("mdx")
+            ):
+                self.show_error(
+                    f"{field['caption']}: "
+                    f"{field.get('status')} — "
+                    f"{field.get('mapping_reason', 'mapping not verified')}"
+                )
+                return
+
+            elif any(
+                self.fields[selected].get("mdx") == field["mdx"]
+                for selected in self.chosen["measures"]
+            ):
+                self.show_error(
+                    "This base Measure is already selected"
+                )
+                return
+
+            else:
+                self.chosen["measures"].append(item)
+
+            self.refresh_axis(
+                "measures",
+                select_id=item,
+            )
+
+        def refresh_axis(
+            self,
+            axis: str,
+            select_id: str | None = None,
+        ) -> None:
+            from textual.widgets import OptionList
+            from textual.widgets.option_list import Option
+
+            control = {
+                "x": "designer_x",
+                "y": "designer_y",
+                "measures": "designer_values",
+            }[axis]
+
+            widget = self.query_one(
+                f"#{control}",
+                OptionList,
+            )
+
+            items = self.chosen[axis]
+
+            previous = widget.highlighted_option
+            previous_id = (
+                previous.id
+                if previous is not None
+                else None
+            )
+
+            current_ids = [
+                option.id
+                for option in widget.options
+            ]
+
+            if current_ids == items:
+                return
+
+            widget.clear_options()
+            widget.add_options(
+                [
+                    Option(
+                        f"{index + 1}. "
+                        f"{self.fields[item]['caption']}",
+                        id=item,
+                    )
+                    for index, item in enumerate(items)
+                ]
+            )
+
+            if not items:
+                widget.highlighted = None
+                return
+
+            target = (
+                select_id
+                if select_id in items
+                else previous_id
+                if previous_id in items
+                else items[-1]
+            )
+
+            widget.highlighted = items.index(target)
+
+        def refresh_layout(self) -> None:
+            for axis in ("x", "y", "measures"):
+                self.refresh_axis(axis)
+
+        def modify_axis(self, operation: str) -> None:
+            from textual.widgets import OptionList
+
+            axis = (
+                "measures"
+                if operation.startswith("value_")
+                else operation[0]
+            )
+
+            control = {
+                "x": "designer_x",
+                "y": "designer_y",
+                "measures": "designer_values",
+            }[axis]
+
+            widget = self.query_one(
+                f"#{control}",
+                OptionList,
+            )
+
+            selected = widget.highlighted_option
+
+            if selected is None:
+                self.show_error(
+                    "Select a field in that axis first"
+                )
+                return
+
+            item = selected.id
+            items = self.chosen[axis]
+
+            if item not in items:
+                self.show_error(
+                    "Select a field in that axis first"
+                )
+                return
+
+            index = items.index(item)
+
+            if operation.endswith("remove"):
+                items.pop(index)
+
+                target = (
+                    items[min(index, len(items) - 1)]
+                    if items
+                    else None
+                )
+
+            else:
+                next_index = (
+                    index - 1
+                    if operation.endswith("up")
+                    else index + 1
+                )
+
+                if not 0 <= next_index < len(items):
+                    return
+
+                items[index], items[next_index] = (
+                    items[next_index],
+                    items[index],
+                )
+
+                target = item
+
+            self.refresh_axis(
+                axis,
+                select_id=target,
+            )
+        def build_query(self) -> dict:
+            profile = cube_profile(self.code, self.cube_type)
+
+            selections = {
+                axis: list(self.chosen[axis])
+                for axis in ("x", "y", "measures")
+            }
+
+            if not selections["x"]:
+                raise ValueError("Select at least one X / ROWS field")
+
+            if not selections["y"]:
+                raise ValueError("Select at least one Y / COLUMNS field")
+
+            if not selections["measures"]:
+                raise ValueError("Select at least one VALUES / MEASURES field")
+
+            selected_ids = list(dict.fromkeys(
+                selections["x"]
+                + selections["y"]
+                + selections["measures"]
+            ))
+
+            selected_fields = []
+
+            for item in selected_ids:
+                field = self.fields.get(item)
+
+                if field is None:
+                    raise ValueError(
+                        f"Selected field not found: {item}"
+                    )
+
+                if (
+                    field.get("status") not in ("MAPPED", "VERIFIED")
+                    or not field.get("mdx")
+                ):
+                    raise ValueError(
+                        f"Field cannot be applied: "
+                        f"{field.get('caption', item)}"
+                    )
+
+                selected_fields.append({
+                    "id": field["id"],
+                    "mdx": field["mdx"],
+                    "caption": field["caption"],
+                    "type": field["type"],
+                    "status": field["status"],
+                })
+
+            config = {
+                "schema_version": SCHEMA_VERSION,
+                "code": self.code,
+                "cube_type": self.cube_type,
+                "cube": profile["cube"],
+                "catalog": profile["catalog"],
+                "x": [
+                    self.fields[item]["mdx"]
+                    for item in selections["x"]
+                ],
+                "y": [
+                    self.fields[item]["mdx"]
+                    for item in selections["y"]
+                ],
+                "measures": [
+                    self.fields[item]["mdx"]
+                    for item in selections["measures"]
+                ],
+                "selection_ids": selections,
+                "selected_fields": selected_fields,
+                "filters": [],
+                "workers": int(
+                    self.query_one(
+                        "#designer_workers", Input
+                    ).value
+                ),
+                "x_chunk": int(
+                    self.query_one(
+                        "#designer_x_chunk", Input
+                    ).value
+                ),
+                "y_chunk": int(
+                    self.query_one(
+                        "#designer_y_chunk", Input
+                    ).value
+                ),
+                "timeout": 60,
+                "delay": 1.0,
+            }
+
+            return validate_query(config)
+        
+        def preview_query(self) -> None:
+            try:
+                query = self.build_query()
+                mdx = selected_mdx(query)
+
+                self.query_one(
+                    "#designer_preview",
+                    Static,
+                ).update(
+                    f"CODE: {query['code']} / {query.get('cube_type', 'FY')} / {query['cube']}\n"
+                    f"X ROWS (Axis1): {len(query['x'])}   "
+                    f"Y COLUMNS (Axis0): {len(query['y'])}   "
+                    f"VALUES: {len(query['measures'])}\n"
+                    f"Workers: {query['workers']}  "
+                    f"Chunks: {query['x_chunk']} × {query['y_chunk']}\n"
+                    f"NOTE: CrossJoin queries may be expensive.\n"
+                    f"{mdx}"
+                )
+
+            except Exception as exc:
+                self.show_error(
+                    f"PREVIEW FAILED: {type(exc).__name__}: {exc}"
+                )
+
+        def show_error(self, message: str) -> None:
+            self.query_one("#designer_preview", Static).update("VALIDATION: " + message[:450])
+
+        def cancel_duplicate(self) -> None:
+            self.pending_duplicate = None
+            self.query_one("#duplicate_confirm", Button).display = False
+            self.query_one("#duplicate_cancel", Button).display = False
+
+        def apply_selection(self, force_duplicate: bool = False) -> None:
+            try:
+                from oic_parallel_collector import build_selected_task_plan
+                config = self.build_query()
+                fingerprint = applied_query_identity(config)
+                selection = self.selection_path
+
+                if force_duplicate and self.pending_duplicate != fingerprint:
+                    self.cancel_duplicate()
+                    raise ValueError(
+                        "Query changed after duplicate warning; press APPLY again"
+                    )
+
+                with applied_list_write_lock(selection):
+                    envelope, legacy = read_applied_queries(selection)
+                    entries = envelope["queries"]
+
+                    duplicate = next(
+                        (item for item in entries
+                         if applied_query_identity(item["query"]) == fingerprint),
+                        None,
+                    )
+                    if duplicate and not force_duplicate:
+                        self.pending_duplicate = fingerprint
+                        self.query_one("#duplicate_confirm", Button).display = True
+                        self.query_one("#duplicate_cancel", Button).display = True
+                        self.show_error(
+                            f"DUPLICATE: matches {duplicate['query_id']} "
+                            "(same category, cube, X, Y, VALUES, Filters). "
+                            "Press ADD ANYWAY or CANCEL DUPLICATE."
+                        )
+                        return
+
+                    # Stable, monotonic IDs: never reuse removed Query IDs.
+                    sequence = int(envelope["next_query_sequence"])
+                    existing_ids = {item["query_id"] for item in entries}
+                    query_id = f"Q{sequence:03d}"
+                    while query_id in existing_ids:
+                        sequence += 1
+                        query_id = f"Q{sequence:03d}"
+                    config["query_id"] = query_id
+                    plan = build_selected_task_plan(config)
+                    entries.append({
+                        "query_id": query_id,
+                        "query": config,
+                        "task_plan": plan,
+                        "applied_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    envelope["next_query_sequence"] = sequence + 1
+                    save_applied_queries(
+                        selection, envelope, backup_legacy=legacy,
+                    )
+
+                self.cancel_duplicate()
+                self.query_one("#designer_preview", Static).update(
+                    f"APPLIED {query_id} / {config['code']}/"
+                    f"{config.get('cube_type', 'FY')} / {config['cube']}\n"
+                    f"Prepared {len(plan['assignments'])} worker allocations. "
+                    "Task count is DYNAMIC until member discovery.\n"
+                    f"APPLIED QUERIES: {len(entries)}. "
+                    "Designer remains open."
+                )
+            except Exception as exc:
+                self.show_error(
+                    f"APPLY FAILED: {type(exc).__name__}: {exc}"
+                )
+
+        def catalog_refreshed(self, code: str, cube_type: str,
+                              catalog: dict | None, error: str | None):
+            if code == self.code and cube_type == self.cube_type:
+                self.by_category[(code, cube_type)] = {
+                    axis: list(v) for axis, v in self.chosen.items()
+                }
+                self._changing_cube = True
+                control = self.query_one("#designer_cube", Select)
+                control.set_options([(f"{kind} / {status}", kind)
+                                     for kind, status in cube_options(code)])
+                control.value = cube_type
+                self._changing_cube = False
+                self.update_catalog(code, cube_type)
+            if error:
+                self.show_error("Live refresh failed; saved catalog loaded: " + error)
+
+        def action_cancel(self) -> None:
+            self.exit()
+
+        def on_button_pressed(
+            self,
+            event: Button.Pressed,
+        ) -> None:
+            operation = event.button.id
+
+            if operation == "add_to_x":
+                self.move_field("x")
+
+            elif operation == "add_to_y":
+                self.move_field("y")
+
+            elif operation == "add_to_values":
+                self.action_field_to_values()
+
+            elif operation in (
+                "x_up",
+                "x_down",
+                "x_remove",
+                "y_up",
+                "y_down",
+                "y_remove",
+                "value_up",
+                "value_down",
+                "value_remove",
+            ):
+                self.modify_axis(operation)
+
+            elif operation == "reload_designer_catalog":
+                self.refresh_catalog_worker()
+            elif operation == "verify_designer_field":
+                self.verify_selected_field()
+
+            elif operation == "designer_preview_button":
+                self.preview_query()
+
+            elif operation == "designer_apply":
+                self.apply_selection()
+
+            elif operation == "duplicate_confirm":
+                self.apply_selection(force_duplicate=True)
+            elif operation == "duplicate_cancel":
+                self.cancel_duplicate()
+            elif operation == "designer_cancel":
+                self.action_cancel()
+
     # ========================================================
     # LAUNCH TEXTUAL APPLICATION
     # ========================================================
 
-    OICApp().run()
+    if return_app:
+        return OICApp()
+    if getattr(args,"job_designer",False):
+        with applied_list_write_lock(Path(args.jobs_file).with_suffix(".designer")):
+            OICJobDesigner().run()
+    elif getattr(args, "designer", False):
+        OICQueryDesigner().run()
+    else:
+        OICApp().run()
+
+def launch_auto_auth() -> None:
+    import os
+    import sys
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parent
+    auth_script = project_root / "oic_auto_auth.py"
+
+    if not auth_script.is_file():
+        print(
+            "AUTO AUTH: oic_auto_auth.py not found",
+            file=sys.stderr,
+        )
+        return
+
+    try:
+        from oic_auto_auth import auto_auth_running
+
+        if auto_auth_running():
+            return
+
+        if os.name != "nt":
+            print(
+                "AUTO AUTH: Windows is required",
+                file=sys.stderr,
+            )
+            return
+
+        wt = shutil.which("wt.exe") or shutil.which("wt")
+
+        if wt:
+            try:
+                result = subprocess.run(
+                    [
+                        wt,
+                        "-w", "new",
+                        "new-tab",
+                        "--startingDirectory", str(project_root),
+                        "--title", "OIC AUTO AUTH",
+                        "--suppressApplicationTitle",
+                        sys.executable,
+                        str(auth_script),
+                    ],
+                    cwd=str(project_root),
+                    check=False,
+                    timeout=15,
+                )
+
+                if result.returncode == 0:
+                    return
+
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        # Visible console fallback when Windows Terminal
+        # is unavailable or fails to launch.
+
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(auth_script),
+            ],
+            cwd=str(project_root),
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+
+    except Exception as exc:
+        print(
+            f"AUTO AUTH LAUNCH FAILED: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+    # Actual window launch requires verification on Windows.
+
 
 
 # ============================================================
@@ -4224,6 +7602,36 @@ def main() -> int:
     )
 
     parser.add_argument(
+        "--job-designer",
+        action="store_true",
+    )
+
+    parser.add_argument(
+        "--jobs-file",
+        default=str(JOB_LIST_PATH),
+    )
+
+    parser.add_argument("--edit-job")
+
+    parser.add_argument(
+        "--designer",
+        action="store_true",
+        help="Open the dedicated Textual query designer",
+    )
+
+    parser.add_argument(
+        "--selection-file",
+        type=str,
+        default="output/applied_queries.json",
+    )
+
+    parser.add_argument(
+        "--category",
+        choices=list(PROFILES),
+        default="MV",
+    )
+
+    parser.add_argument(
         "--cli",
         action="store_true",
         help=(
@@ -4235,9 +7643,7 @@ def main() -> int:
     parser.add_argument(
         "--headless",
         action="store_true",
-        help=(
-            "Run collection without Terminal UI"
-        ),
+        help="Run collection without Terminal UI",
     )
 
     parser.add_argument(
@@ -4273,25 +7679,26 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    if (
-        args.timeout < 1
-        or args.retries < 1
-    ):
+    if args.timeout < 1 or args.retries < 1:
         parser.error(
             "--timeout and --retries must be positive"
         )
-
-    # --cli is now an interactive UI alias.
-    # It never starts authentication before UI startup.
-    #
-    # Explicit headless mode remains available for
-    # scripts and scheduled jobs.
 
     if args.headless or args.test_only:
         return run_headless(args)
 
     try:
+        # Launch independent AUTO AUTH window only
+        # when starting the Main Collector.
+        #
+        # No duplicate launch from Query Designer,
+        # Job Designer, Headless or Test Only modes.
+
+        if not args.designer and not args.job_designer:
+            launch_auto_auth()
+
         launch_terminal_ui(args)
+
         return 0
 
     except RuntimeError as exc:

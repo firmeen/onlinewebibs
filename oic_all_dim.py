@@ -1244,287 +1244,897 @@ def wait_seconds(seconds,check=lambda:False):
 EXCEL_DATA_ROWS = 1_048_575
 
 
-def export_consolidated_excel(db,prep,rid=None,on_progress=None):
-    """Supervisor-only, offline export of the entire committed preparation.
+def export_consolidated_excel(db, prep, rid=None, on_progress=None):
+    """Export committed SQLite data using XlsxWriter.
 
-    Rebuild from validated raw XML, including prior runs, so resume is
-    idempotent. No worker writes XLSX; split workbooks only at Excel's row limit.
+    Raw XML is used only when SQLite values or display captions are incomplete.
+    The fast path follows saved request scope ordering instead of XML axis order.
+    Raw XML hashes are checked only when the fallback is required.
+
+    Workbook equivalence and export performance require runtime verification.
     """
-    root=OUTPUT/"excel"/prep[:12]
-    staging=root/(".export_"+uuid.uuid4().hex[:12])
-    total=db.conn.execute("SELECT count(*) FROM oic_requests WHERE prep=? AND status IN ('COMMITTED','EMPTY')",(prep,)).fetchone()[0]
-    done=rows_written=0
-    files=[]
-    wb=sheet=None
-    part_rows=0
-    current_cube=None
-    missing_members=0
-    last_report=0.0
-    started=time.monotonic()
-    header_format=integer_format=decimal_format=None
 
-    def report(status,error=None):
+    root = OUTPUT / "excel" / prep[:12]
+    staging = root / (".export_" + uuid.uuid4().hex[:12])
+
+    total = db.conn.execute("""
+        SELECT count(*)
+        FROM oic_requests
+        WHERE prep = ?
+        AND status IN ('COMMITTED', 'EMPTY')
+    """, (prep,)).fetchone()[0]
+
+    done = 0
+    rows_written = 0
+    sqlite_requests = 0
+    xml_fallback_requests = 0
+
+    files = []
+    wb = sheet = None
+    part_rows = 0
+    current_cube = None
+    missing_members = 0
+    last_report = 0.0
+    started = time.monotonic()
+
+    header_format = None
+    integer_format = None
+    decimal_format = None
+
+    def report(status, error=None):
         nonlocal last_report
-        last_report=time.monotonic()
-        state={"run_id":rid,"status":status,"requests":done,"total_requests":total,
-               "rows":rows_written,"files":len(files),"error":error}
-        db.conn.execute("""UPDATE oic_preparations SET summary_json=json_set(
-            coalesce(summary_json,'{}'),'$.excel_export',json(?)) WHERE id=?""",
-            (json.dumps(state,ensure_ascii=False),prep))
+
+        last_report = time.monotonic()
+
+        state = {
+            "run_id": rid,
+            "status": status,
+            "requests": done,
+            "total_requests": total,
+            "rows": rows_written,
+            "files": len(files),
+            "sqlite_requests": sqlite_requests,
+            "xml_fallback_requests": xml_fallback_requests,
+            "elapsed": round(time.monotonic() - started, 2),
+            "error": error,
+        }
+
+        db.conn.execute("""
+            UPDATE oic_preparations
+            SET summary_json = json_set(
+                coalesce(summary_json, '{}'),
+                '$.excel_export',
+                json(?)
+            )
+            WHERE id = ?
+        """, (json.dumps(state, ensure_ascii=False), prep))
+
         if rid:
-            notify_collection_progress(db,rid,on_progress)
+            notify_collection_progress(db, rid, on_progress)
 
     try:
         report("EXPORTING")
+
         if not total:
             report("EMPTY")
             return 0
-        import xlsxwriter
-        root.mkdir(parents=True,exist_ok=True)
-        staging.mkdir()
-        from oic_all_dim_prepare import classify_fields
-        from collections import Counter
 
-        # Resolve display labels from the saved web catalog only, never expose MDX.
+        import xlsxwriter
+
+        from collections import Counter
+        from oic_all_dim_prepare import classify_fields
+
+        root.mkdir(parents=True, exist_ok=True)
+        staging.mkdir()
+
+        # ====================================================
+        # DISPLAY LABELS
+        # ====================================================
+
         def clean_caption(value):
-            text=str(value or "").strip()
-            if not text or text=="(unnamed)" or re.search(r"\]\s*\.\s*&?\[",text):
+            text = str(value or "").strip()
+
+            if (
+                not text
+                or text == "(unnamed)"
+                or re.search(r"\]\s*\.\s*&?\[", text)
+            ):
                 return ""
+
             return " ".join(text.split())
 
-        def field_labels(fields,reserved=()):
-            labels={}
-            used=set(reserved)
-            bases={key:clean_caption((field.get("details") or {}).get("CAPTION"))
-                   or clean_caption(field.get("caption")) or clean_caption(field.get("display"))
-                   for key,field in fields.items()}
-            counts=Counter(bases.values())
-            for key,field in fields.items():
-                label=bases[key]
-                # A real source CAPTION may equal DATAFIELD (e.g. an acronym).
-                # Reject only a technical fallback when the source caption is absent.
-                if not label or (not clean_caption((field.get("details") or {}).get("CAPTION"))
-                                 and label==clean_caption((field.get("details") or {}).get("DATAFIELD"))):
-                    raise RuntimeError("Missing display caption in saved OIC catalog")
-                if counts[label]>1:
-                    folder=clean_caption(field.get("dimension"))
-                    if folder and re.search(r"[\u0e00-\u0e7f]",folder):
-                        label=f"{label} ({folder})"
-                base=label
-                n=2
+        def field_labels(fields, reserved=()):
+            labels = {}
+            used = set(reserved)
+
+            bases = {
+                key: (
+                    clean_caption(
+                        (field.get("details") or {}).get("CAPTION")
+                    )
+                    or clean_caption(field.get("caption"))
+                    or clean_caption(field.get("display"))
+                )
+                for key, field in fields.items()
+            }
+
+            counts = Counter(bases.values())
+
+            for key, field in fields.items():
+                label = bases[key]
+
+                if not label or (
+                    not clean_caption(
+                        (field.get("details") or {}).get("CAPTION")
+                    )
+                    and label == clean_caption(
+                        (field.get("details") or {}).get("DATAFIELD")
+                    )
+                ):
+                    raise RuntimeError(
+                        "Missing display caption in saved OIC catalog"
+                    )
+
+                if counts[label] > 1:
+                    folder = clean_caption(field.get("dimension"))
+
+                    if folder and re.search(r"[\u0e00-\u0e7f]", folder):
+                        label = f"{label} ({folder})"
+
+                base = label
+                n = 2
+
                 while label in used:
-                    label=f"{base} ({n})"
-                    n+=1
+                    label = f"{base} ({n})"
+                    n += 1
+
                 used.add(label)
-                labels[key]=label
+                labels[key] = label
+
             return labels
 
-        # Preserve catalog sequence; include only measures present in the plan.
-        fields_by_cube={}
-        for cube,raw in db.conn.execute("SELECT cube,field_json FROM oic_fields WHERE prep=? ORDER BY cube,field_id",(prep,)):
-            fields_by_cube.setdefault(cube,[]).append(json.loads(raw))
-        planned={}
-        for cube,raw in db.conn.execute("SELECT cube,scope_json FROM oic_jobs WHERE prep=?",(prep,)):
-            scope=json.loads(raw)
-            item=planned.setdefault(cube,{"measures":set(),"dimensions":set()})
+        # ====================================================
+        # LOAD SAVED CATALOG
+        # ====================================================
+
+        fields_by_cube = {}
+
+        for cube, raw in db.conn.execute("""
+            SELECT cube, field_json
+            FROM oic_fields
+            WHERE prep = ?
+            ORDER BY cube, field_id
+        """, (prep,)):
+            fields_by_cube.setdefault(cube, []).append(
+                json.loads(raw)
+            )
+
+        planned = {}
+
+        for cube, raw in db.conn.execute("""
+            SELECT cube, scope_json
+            FROM oic_jobs
+            WHERE prep = ?
+        """, (prep,)):
+            scope = json.loads(raw)
+
+            item = planned.setdefault(
+                cube,
+                {
+                    "measures": set(),
+                    "dimensions": set(),
+                },
+            )
+
             item["measures"].update(scope["measures"])
+
             if scope["hierarchy"]:
                 item["dimensions"].add(scope["hierarchy"])
-        active={row[0] for row in db.conn.execute("SELECT DISTINCT cube FROM oic_requests WHERE prep=? AND status IN ('COMMITTED','EMPTY')",(prep,))}
-        cube_schema={}
+
+        active = {
+            row[0]
+            for row in db.conn.execute("""
+                SELECT DISTINCT cube
+                FROM oic_requests
+                WHERE prep = ?
+                AND status IN ('COMMITTED', 'EMPTY')
+            """, (prep,))
+        }
+
+        cube_schema = {}
+
         def order(field):
             try:
-                return int(field.get("seq") or (field.get("details") or {}).get("SEQ") or 0)
-            except (ValueError,TypeError):
+                return int(
+                    field.get("seq")
+                    or (field.get("details") or {}).get("SEQ")
+                    or 0
+                )
+            except (ValueError, TypeError):
                 return 0
-        for cube in sorted(active):
-            dims,measures=classify_fields(fields_by_cube.get(cube,[]))
-            requested=planned[cube]
-            if not requested["measures"].issubset(measures) or not requested["dimensions"].issubset(dims):
-                raise RuntimeError(f"Saved catalog is incomplete for {cube}")
-            selected={m:measures[m] for m in sorted(requested["measures"],key=lambda m:(order(measures[m]),m))}
-            dimensions={h:dims[h] for h in sorted(requested["dimensions"],key=lambda h:(order(dims[h]),h))}
-            columns=field_labels(selected,("ปี","มุมมอง","รายการ"))
-            headers=["ปี","มุมมอง","รายการ",*columns.values()]
-            if len(headers)>16384:
-                raise RuntimeError(f"Excel column limit exceeded for {cube}")
-            cube_schema[cube]=(list(selected),field_labels(dimensions,("ภาพรวม",)),headers)
-        captions={}
-        for cube,hierarchy,name,caption,metadata in db.conn.execute(
-                "SELECT cube,hierarchy,unique_name,caption,metadata_json FROM oic_members WHERE prep=?",(prep,)):
-            item=json.loads(metadata)
-            captions[(cube,hierarchy,name)]="รวมทั้งหมด" if item.get("is_all_member") else clean_caption(caption)
 
-        def member_caption(cube,hierarchy,name,axis_captions):
+        for cube in sorted(active):
+            dims, measures = classify_fields(
+                fields_by_cube.get(cube, [])
+            )
+
+            requested = planned[cube]
+
+            if (
+                not requested["measures"].issubset(measures)
+                or not requested["dimensions"].issubset(dims)
+            ):
+                raise RuntimeError(
+                    f"Saved catalog is incomplete for {cube}"
+                )
+
+            selected = {
+                m: measures[m]
+                for m in sorted(
+                    requested["measures"],
+                    key=lambda m: (order(measures[m]), m),
+                )
+            }
+
+            dimensions = {
+                h: dims[h]
+                for h in sorted(
+                    requested["dimensions"],
+                    key=lambda h: (order(dims[h]), h),
+                )
+            }
+
+            columns = field_labels(
+                selected,
+                ("ปี", "มุมมอง", "รายการ"),
+            )
+
+            headers = [
+                "ปี",
+                "มุมมอง",
+                "รายการ",
+                *columns.values(),
+            ]
+
+            if len(headers) > 16384:
+                raise RuntimeError(
+                    f"Excel column limit exceeded for {cube}"
+                )
+
+            cube_schema[cube] = (
+                list(selected),
+                field_labels(dimensions, ("ภาพรวม",)),
+                headers,
+            )
+
+        # ====================================================
+        # LOAD MEMBER CAPTIONS
+        # ====================================================
+
+        captions = {}
+
+        for cube, hierarchy, name, caption, metadata in db.conn.execute("""
+            SELECT
+                cube,
+                hierarchy,
+                unique_name,
+                caption,
+                metadata_json
+            FROM oic_members
+            WHERE prep = ?
+        """, (prep,)):
+            item = json.loads(metadata)
+
+            captions[(cube, hierarchy, name)] = (
+                "รวมทั้งหมด"
+                if item.get("is_all_member")
+                else clean_caption(caption)
+            )
+
+        def member_caption(cube, hierarchy, name, axis_captions):
             nonlocal missing_members
-            label=captions.get((cube,hierarchy,name)) or axis_captions.get(name)
+
+            label = (
+                captions.get((cube, hierarchy, name))
+                or axis_captions.get(name)
+            )
+
             if not label:
-                missing_members+=1
+                missing_members += 1
                 return "ไม่ระบุ"
+
             return label
+
+        # ====================================================
+        # PRESERVE EXCEL NUMERIC PRECISION
+        # ====================================================
 
         def value(raw):
             if raw is None:
                 return None
+
             try:
-                d=Decimal(raw)
-                if d.is_finite() and len(d.as_tuple().digits)<=15 and abs(d)<Decimal("1e15"):
-                    if d==d.to_integral_value():
+                d = Decimal(raw)
+
+                if (
+                    d.is_finite()
+                    and len(d.as_tuple().digits) <= 15
+                    and abs(d) < Decimal("1e15")
+                ):
+                    if d == d.to_integral_value():
                         return int(d)
-                    number=float(d)
-                    if number!=0:
+
+                    number = float(d)
+
+                    if number != 0:
                         return number
-            except (InvalidOperation,OverflowError,ValueError):
+
+            except (InvalidOperation, OverflowError, ValueError):
                 pass
-            # Preserve values beyond Excel's 15-digit precision as plain text.
+
             try:
-                if d.is_finite() and abs(d.adjusted())<300:
-                    return format(d,"f")
-            except (NameError,ValueError,OverflowError):
+                if d.is_finite() and abs(d.adjusted()) < 300:
+                    return format(d, "f")
+            except (NameError, ValueError, OverflowError):
                 pass
+
             return str(raw)
 
-        def append(target,row,items):
-            for col,item in enumerate(items):
+        # ====================================================
+        # SQLITE FAST PATH
+        # ====================================================
+
+        def load_sqlite_rows(request, scope):
+            cube = request["cube"]
+            hierarchy = scope["hierarchy"]
+            year_hierarchy = scope["year_hierarchy"]
+
+            years = scope["years"]
+
+            members = (
+                scope["members"]
+                if hierarchy
+                else [""]
+            )
+
+            measures = set(scope["measures"])
+
+            if not years or not members or not measures:
+                return None
+
+            if hierarchy and hierarchy == year_hierarchy:
+                return None
+
+            # Use raw XML if display captions are unavailable.
+            if any(
+                not captions.get((cube, year_hierarchy, year))
+                for year in years
+            ):
+                return None
+
+            if hierarchy and any(
+                not captions.get((cube, hierarchy, member))
+                for member in members
+            ):
+                return None
+
+            observations = {}
+
+            # Reconstruct the existing observation IDs using
+            # the same identity calculation as commit_request().
+            for member in members:
+                for year in years:
+                    coordinates = [
+                        (year_hierarchy, year)
+                    ]
+
+                    if hierarchy:
+                        coordinates.append(
+                            (hierarchy, member)
+                        )
+
+                    observation_id = digest([
+                        prep,
+                        cube,
+                        hierarchy or "YEAR_ONLY",
+                        sorted(coordinates),
+                    ])
+
+                    observations[observation_id] = (
+                        year,
+                        member,
+                    )
+
+            if len(observations) != len(years) * len(members):
+                return None
+
+            grouped = {
+                coordinate: {}
+                for coordinate in observations.values()
+            }
+
+            observation_ids = list(observations)
+
+            expected = len(observation_ids) * len(measures)
+            received = 0
+
+            # Indexed primary-key lookups.
+            # Keep each batch below SQLite's variable limit.
+            batch_size = 400
+
+            for offset in range(
+                0,
+                len(observation_ids),
+                batch_size,
+            ):
+                batch = observation_ids[
+                    offset:offset + batch_size
+                ]
+
+                placeholders = ",".join(
+                    "?" for _ in batch
+                )
+
+                cursor = db.conn.execute(f"""
+                    SELECT
+                        observation,
+                        measure,
+                        value_raw
+                    FROM oic_values
+                    WHERE observation IN ({placeholders})
+                    AND request = ?
+                """, (*batch, request["id"]))
+
+                for observation_id, measure, raw in cursor:
+                    if measure not in measures:
+                        return None
+
+                    coordinate = observations[observation_id]
+                    values = grouped[coordinate]
+
+                    if measure in values:
+                        return None
+
+                    values[measure] = raw
+                    received += 1
+
+            # If another request overwrote an observation value,
+            # or any expected cell is missing, use the original XML.
+            if received != expected:
+                return None
+
+            if any(
+                set(values) != measures
+                for values in grouped.values()
+            ):
+                return None
+
+            return grouped
+
+        # ====================================================
+        # RAW XML FALLBACK
+        # ====================================================
+
+        def load_raw_rows(request, scope):
+            raw = (
+                Path(request["response_path"])
+                if request["response_path"]
+                else None
+            )
+
+            if (
+                not raw
+                or not raw.resolve().is_relative_to(
+                    OUTPUT.resolve()
+                )
+                or not raw.is_file()
+                or not request["response_hash"]
+            ):
+                raise RuntimeError(
+                    "Committed raw XML unavailable: "
+                    f"{request['id'][:12]}"
+                )
+
+            data = raw.read_bytes()
+
+            if digest(data) != request["response_hash"]:
+                raise RuntimeError(
+                    "Raw response hash mismatch: "
+                    f"{request['id'][:12]}"
+                )
+
+            axis_captions = {}
+
+            years, axes, cells, updated = parse_xmla(
+                data,
+                scope,
+                export_mode=True,
+                captions=axis_captions,
+            )
+
+            axis_captions = {
+                name: clean_caption(caption)
+                for name, caption in axis_captions.items()
+            }
+
+            grouped = {}
+
+            width = len(years)
+
+            for idx, (member, measure) in enumerate(axes):
+                for yi, year in enumerate(years):
+                    ordinal = idx * width + yi
+
+                    grouped.setdefault(
+                        (year, member),
+                        {},
+                    )[measure] = cells.get(
+                        ordinal,
+                        (None, None),
+                    )[0]
+
+            return grouped, axis_captions
+
+        # ====================================================
+        # XLSX STREAMING WRITER
+        # ====================================================
+
+        def append(target, row, items):
+            for col, item in enumerate(items):
+
                 if item is None:
                     continue
-                if isinstance(item,int):
-                    result=target.write_number(row,col,item,integer_format)
-                elif isinstance(item,float):
-                    result=target.write_number(row,col,item,decimal_format)
-                else:
-                    # Match openpyxl's existing Excel text-length limit.
-                    result=target.write_string(row,col,str(item)[:32767])
-                if result!=0:
-                    raise RuntimeError(f"Excel write failed: row={row+1}, col={col+1}, code={result}")
 
-        year_types={"FY":"ปีบัญชี","UY":"ปีรับประกัน","AY":"ปีอุบัติเหตุ"}
+                if isinstance(item, int):
+                    result = target.write_number(
+                        row,
+                        col,
+                        item,
+                        integer_format,
+                    )
+
+                elif isinstance(item, float):
+                    result = target.write_number(
+                        row,
+                        col,
+                        item,
+                        decimal_format,
+                    )
+
+                else:
+                    result = target.write_string(
+                        row,
+                        col,
+                        str(item)[:32767],
+                    )
+
+                if result != 0:
+                    raise RuntimeError(
+                        f"Excel write failed: "
+                        f"row={row + 1}, "
+                        f"col={col + 1}, "
+                        f"code={result}"
+                    )
+
+        year_types = {
+            "FY": "ปีบัญชี",
+            "UY": "ปีรับประกัน",
+            "AY": "ปีอุบัติเหตุ",
+        }
 
         def finish_sheet():
             nonlocal sheet
+
             if sheet is not None:
-                sheet.autofilter(0,0,part_rows,len(cube_schema[current_cube][2])-1)
-                sheet=None
+                sheet.autofilter(
+                    0,
+                    0,
+                    part_rows,
+                    len(cube_schema[current_cube][2]) - 1,
+                )
+
+                sheet = None
 
         def begin_sheet(cube):
-            nonlocal wb,sheet,part_rows,current_cube
-            nonlocal header_format,integer_format,decimal_format
+            nonlocal wb
+            nonlocal sheet
+            nonlocal part_rows
+            nonlocal current_cube
+            nonlocal header_format
+            nonlocal integer_format
+            nonlocal decimal_format
+
             if wb is None:
-                path=staging/f"OIC_DATA_{len(files)+1:03d}.xlsx"
-                wb=xlsxwriter.Workbook(str(path),{
-                    "constant_memory":True,
-                    "strings_to_formulas":False,
-                    "strings_to_urls":False,
-                    "strings_to_numbers":False,
-                    "tmpdir":str(staging),
-                    "use_zip64":True,
+                path = staging / (
+                    f"OIC_DATA_{len(files) + 1:03d}.xlsx"
+                )
+
+                wb = xlsxwriter.Workbook(
+                    str(path),
+                    {
+                        "constant_memory": True,
+                        "strings_to_formulas": False,
+                        "strings_to_urls": False,
+                        "strings_to_numbers": False,
+                        "tmpdir": str(staging),
+                        "use_zip64": True,
+                    },
+                )
+
+                header_format = wb.add_format({
+                    "bold": True,
+                    "font_color": "#FFFFFF",
+                    "bg_color": "#17365D",
+                    "valign": "vcenter",
+                    "text_wrap": True,
                 })
-                header_format=wb.add_format({"bold":True,"font_color":"#FFFFFF",
-                    "bg_color":"#17365D","valign":"vcenter","text_wrap":True})
-                integer_format=wb.add_format({"num_format":"0"})
-                decimal_format=wb.add_format({"num_format":"0.###############"})
-            category,kind=cube.split("/")
-            sheet=wb.add_worksheet(f"{category} {year_types[kind]}")
-            current_cube=cube
-            part_rows=0
-            sheet.freeze_panes(1,0)
-            sheet.set_row(0,34)
-            headers=cube_schema[cube][2]
-            for idx,label in enumerate(headers):
-                sheet.set_column(idx,idx,12 if idx==0 else 28 if idx<=2 else min(36,max(18,len(label)*0.85)))
-            if sheet.write_row(0,0,[label[:32767] for label in headers],header_format)!=0:
-                raise RuntimeError(f"Excel header write failed: {cube}")
+
+                integer_format = wb.add_format({
+                    "num_format": "0",
+                })
+
+                decimal_format = wb.add_format({
+                    "num_format": "0.###############",
+                })
+
+            category, kind = cube.split("/")
+
+            sheet = wb.add_worksheet(
+                f"{category} {year_types[kind]}"
+            )
+
+            current_cube = cube
+            part_rows = 0
+
+            sheet.freeze_panes(1, 0)
+            sheet.set_row(0, 34)
+
+            headers = cube_schema[cube][2]
+
+            for idx, label in enumerate(headers):
+                width = (
+                    12
+                    if idx == 0
+                    else 28
+                    if idx <= 2
+                    else min(36, max(18, len(label) * 0.85))
+                )
+
+                sheet.set_column(idx, idx, width)
+
+            result = sheet.write_row(
+                0,
+                0,
+                [label[:32767] for label in headers],
+                header_format,
+            )
+
+            if result != 0:
+                raise RuntimeError(
+                    f"Excel header write failed: {cube}"
+                )
 
         def save_part():
-            nonlocal wb,sheet
+            nonlocal wb
+            nonlocal sheet
+
             finish_sheet()
-            path=staging/f"OIC_DATA_{len(files)+1:03d}.xlsx"
+
+            path = staging / (
+                f"OIC_DATA_{len(files) + 1:03d}.xlsx"
+            )
+
             wb.close()
-            wb=sheet=None
+
+            wb = None
+            sheet = None
+
             files.append(path)
 
-        requests=db.conn.execute("""SELECT r.id,r.cube,r.scope_json,r.response_path,r.response_hash
-            FROM oic_requests r JOIN oic_jobs j ON j.prep=r.prep AND j.id=r.job
-            WHERE r.prep=? AND r.status IN ('COMMITTED','EMPTY')
-            ORDER BY CASE substr(r.cube,1,2) WHEN 'AH' THEN 1 WHEN 'FI' THEN 2 WHEN 'MR' THEN 3 WHEN 'MI' THEN 4 WHEN 'MV' THEN 5 ELSE 6 END,
-                     CASE substr(r.cube,4) WHEN 'FY' THEN 1 WHEN 'UY' THEN 2 WHEN 'AY' THEN 3 ELSE 4 END,
-                     json_extract(j.scope_json,'$.job_index'),
-                     json_extract(r.scope_json,'$.year_offset'),
-                     json_extract(r.scope_json,'$.member_offset'),r.id""",(prep,))
-        for r in requests:
-            scope=json.loads(r["scope_json"])
-            raw=Path(r["response_path"]) if r["response_path"] else None
-            if (not raw or not raw.resolve().is_relative_to(OUTPUT.resolve())
-                    or not raw.is_file() or not r["response_hash"]):
-                raise RuntimeError(f"Committed raw XML unavailable: {r['id'][:12]}")
-            data=raw.read_bytes()
-            if digest(data)!=r["response_hash"]:
-                raise RuntimeError(f"Raw response hash mismatch: {r['id'][:12]}")
-            cube=r["cube"]
-            hierarchy=scope["hierarchy"]
-            needs_captions=any(not captions.get((cube,scope["year_hierarchy"],year)) for year in scope["years"]) or (
-                hierarchy and any(not captions.get((cube,hierarchy,member)) for member in scope["members"]))
-            axis_captions={}
-            years,axes,cells,updated=parse_xmla(data,scope,export_mode=True,
-                                               captions=axis_captions if needs_captions else None)
-            if axis_captions:
-                axis_captions={name:clean_caption(caption) for name,caption in axis_captions.items()}
-            grouped={}
-            for idx,(member,measure) in enumerate(axes):
-                for yi,year in enumerate(years):
-                    grouped.setdefault((year,member),{})[measure]=value(cells.get(idx*len(years)+yi,(None,None))[0])
-            measures,dimensions,_=cube_schema[cube]
-            for (year,member),values in grouped.items():
+        # ====================================================
+        # EXPORT COMMITTED REQUESTS
+        # ====================================================
+
+        log(
+            f"EXCEL EXPORT | SQLite + XlsxWriter | "
+            f"{total:,} committed requests"
+        )
+
+        requests = db.conn.execute("""
+            SELECT
+                r.id,
+                r.cube,
+                r.scope_json,
+                r.response_path,
+                r.response_hash
+            FROM oic_requests r
+            JOIN oic_jobs j
+                ON j.prep = r.prep
+                AND j.id = r.job
+            WHERE r.prep = ?
+            AND r.status IN ('COMMITTED', 'EMPTY')
+            ORDER BY
+                CASE substr(r.cube, 1, 2)
+                    WHEN 'AH' THEN 1
+                    WHEN 'FI' THEN 2
+                    WHEN 'MR' THEN 3
+                    WHEN 'MI' THEN 4
+                    WHEN 'MV' THEN 5
+                    ELSE 6
+                END,
+                CASE substr(r.cube, 4)
+                    WHEN 'FY' THEN 1
+                    WHEN 'UY' THEN 2
+                    WHEN 'AY' THEN 3
+                    ELSE 4
+                END,
+                json_extract(j.scope_json, '$.job_index'),
+                json_extract(r.scope_json, '$.year_offset'),
+                json_extract(r.scope_json, '$.member_offset'),
+                r.id
+        """, (prep,))
+
+        for request in requests:
+            scope = json.loads(request["scope_json"])
+
+            cube = request["cube"]
+            hierarchy = scope["hierarchy"]
+
+            axis_captions = {}
+
+            # Read already parsed and committed SQLite data.
+            grouped = load_sqlite_rows(request, scope)
+
+            if grouped is None:
+                # Preserve data using the original XML if
+                # SQLite cannot reconstruct the request completely.
+                grouped, axis_captions = load_raw_rows(
+                    request,
+                    scope,
+                )
+
+                xml_fallback_requests += 1
+
+            else:
+                sqlite_requests += 1
+
+            measures, dimensions, _ = cube_schema[cube]
+
+            view = (
+                dimensions[hierarchy]
+                if hierarchy
+                else "ภาพรวม"
+            )
+
+            for (year, member), values in grouped.items():
+
                 if wb is None:
                     begin_sheet(cube)
-                elif current_cube!=cube:
+
+                elif current_cube != cube:
                     finish_sheet()
                     begin_sheet(cube)
-                elif part_rows>=EXCEL_DATA_ROWS:
+
+                elif part_rows >= EXCEL_DATA_ROWS:
                     save_part()
                     begin_sheet(cube)
-                year_label=member_caption(cube,scope["year_hierarchy"],year,axis_captions)
-                if re.fullmatch(r"[0-9]{4}",year_label):
-                    year_label=int(year_label)
-                view=dimensions[hierarchy] if hierarchy else "ภาพรวม"
-                member_label=member_caption(cube,hierarchy,member,axis_captions) if hierarchy else "รวมทั้งหมด"
-                append(sheet,part_rows+1,[year_label,view,member_label,*[values.get(m) for m in measures]])
-                part_rows+=1
-                rows_written+=1
-            done+=1
-            if time.monotonic()-last_report>=1:
+
+                year_label = member_caption(
+                    cube,
+                    scope["year_hierarchy"],
+                    year,
+                    axis_captions,
+                )
+
+                if re.fullmatch(r"[0-9]{4}", year_label):
+                    year_label = int(year_label)
+
+                member_label = (
+                    member_caption(
+                        cube,
+                        hierarchy,
+                        member,
+                        axis_captions,
+                    )
+                    if hierarchy
+                    else "รวมทั้งหมด"
+                )
+
+                append(
+                    sheet,
+                    part_rows + 1,
+                    [
+                        year_label,
+                        view,
+                        member_label,
+                        *[
+                            value(values.get(measure))
+                            for measure in measures
+                        ],
+                    ],
+                )
+
+                part_rows += 1
+                rows_written += 1
+
+            done += 1
+
+            if time.monotonic() - last_report >= 1:
                 report("EXPORTING")
+
+        # ====================================================
+        # FINALIZE WORKBOOKS
+        # ====================================================
+
         if wb is not None:
             save_part()
-        if done!=total:
-            raise RuntimeError("Committed request count changed during export")
-        # Only publish after every raw response has been validated and written.
+
+        if done != total:
+            raise RuntimeError(
+                "Committed request count changed during export"
+            )
+
+        # Publish only after all requests are exported successfully.
         for path in files:
-            os.replace(path,root/path.name)
-        # A rebuilt snapshot may have fewer parts; remove only our own old files.
-        names={path.name for path in files}
+            os.replace(path, root / path.name)
+
+        names = {
+            path.name
+            for path in files
+        }
+
         for path in root.glob("OIC_DATA_*.xlsx"):
-            if re.fullmatch(r"OIC_DATA_\d{3,}\.xlsx",path.name) and path.name not in names:
+            if (
+                re.fullmatch(
+                    r"OIC_DATA_\d{3,}\.xlsx",
+                    path.name,
+                )
+                and path.name not in names
+            ):
                 path.unlink()
+
         if missing_members:
-            log(f"EXCEL | {missing_members:,} missing display captions shown as ไม่ระบุ")
+            log(
+                f"EXCEL | {missing_members:,} missing display "
+                "captions shown as ไม่ระบุ"
+            )
+
         report("SAVED")
-        log(f"EXCEL SAVED | {len(files)} file(s) | {rows_written:,} rows | "
-            f"{time.monotonic()-started:.2f}s | XlsxWriter / lxml | {root}")
+
+        elapsed = time.monotonic() - started
+
+        log(
+            f"EXCEL SAVED | "
+            f"{len(files)} file(s) | "
+            f"{rows_written:,} rows | "
+            f"{elapsed:.2f}s | "
+            f"SQLite: {sqlite_requests:,} | "
+            f"XML fallback: {xml_fallback_requests:,} | "
+            f"{root}"
+        )
+
         return 0
-    except (Exception,KeyboardInterrupt) as exc:
-        error=f"{type(exc).__name__}: {exc}"[:300]
+
+    except (Exception, KeyboardInterrupt) as exc:
+        error = f"{type(exc).__name__}: {exc}"[:300]
+
         log(f"EXCEL ERROR | {error}")
-        report("FAILED",error)
+
+        report("FAILED", error)
+
         return 1
+
     finally:
         if wb is not None:
             try:
-                # Close temporary worksheet streams before deleting staging on failure.
                 wb.close()
             except Exception:
                 pass
-        shutil.rmtree(staging,ignore_errors=True)
+
+        shutil.rmtree(
+            staging,
+            ignore_errors=True,
+        )
 
 
 def process_request(db,client,r,rid=None,owner=None):

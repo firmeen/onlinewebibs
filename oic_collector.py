@@ -4274,187 +4274,667 @@ def launch_terminal_ui(args, return_app: bool = False):
 
 
         def watch_collection_schedule(self):
-            """Only START ALL is armed for unattended daily resume."""
+
+            """Daily STOP and RESUME using existing operation handlers."""
+
             if not self.schedule_armed:
                 return
+
             from datetime import datetime
-            from oic_all_dim import schedule_available, next_schedule_start, THAILAND_TZ
+
+            from oic_all_dim import (
+                schedule_available,
+                next_schedule_start,
+                THAILAND_TZ,
+            )
+
+            # ------------------------------------------------
+            # OUTSIDE COLLECTION WINDOW
+            # ------------------------------------------------
 
             if not schedule_available("collection"):
+
                 if not self.schedule_paused:
+
                     self.schedule_paused = True
-                    # Retry only a preparation phase interrupted by this schedule,
-                    # not an unrelated incomplete or incompatible saved catalog.
-                    if self.collect_all_active and self.catalog_running:
+
+                    if (
+                        self.collect_all_active
+                        and self.catalog_running
+                    ):
+
                         self.schedule_retry_phase = (
-                            "verify" if "verify" in self.collect_all_attempted else "catalog"
+                            "verify"
+                            if "verify" in self.collect_all_attempted
+                            else "catalog"
                         )
-                    elif self.collect_all_active and self.prepare_running:
+
+                    elif (
+                        self.collect_all_active
+                        and self.prepare_running
+                    ):
+
                         self.schedule_retry_phase = "members"
-                    self.action_stop_collection(scheduled=True)
-                if not self.busy and self.active_run is None:
-                    opening = datetime.fromtimestamp(
-                        next_schedule_start("collection"), THAILAND_TZ
-                    ).strftime("%Y-%m-%d %H:%M")
-                    self.query_one("#status", Static).update(
-                        f"WAITING SCHEDULE / Next collection {opening} ICT"
+
+                    # Identical STOP operation to the STOP button.
+                    # Only automatic continuation is preserved.
+
+                    self.action_stop_collection(
+                        scheduled=True
                     )
-                    self.query_one("#stop", Button).disabled = False
+
+                if (
+                    not self.busy
+                    and not self.catalog_running
+                    and not self.prepare_running
+                    and self.active_run is None
+                ):
+
+                    opening = datetime.fromtimestamp(
+                        next_schedule_start("collection"),
+                        THAILAND_TZ,
+                    ).strftime("%Y-%m-%d %H:%M")
+
+                    self.query_one(
+                        "#status",
+                        Static,
+                    ).update(
+                        f"WAITING SCHEDULE / "
+                        f"Next collection {opening} ICT"
+                    )
+
+                    self.query_one(
+                        "#stop",
+                        Button,
+                    ).disabled = False
+
                 return
 
-            if self.busy or self.catalog_running or self.prepare_running or self.auth_check_running or self.active_run is not None:
+            # ------------------------------------------------
+            # WAIT UNTIL PREVIOUS OPERATION HAS FINISHED
+            # ------------------------------------------------
+
+            if (
+                self.busy
+                or self.catalog_running
+                or self.prepare_running
+                or self.auth_check_running
+                or self.active_run is not None
+            ):
                 return
+
+            # ------------------------------------------------
+            # RESUME EXISTING OPERATION
+            # ------------------------------------------------
+
             if self.schedule_paused:
+
                 self.schedule_paused = False
+
                 self.stop_event.clear()
+
                 self.collect_all_active = True
-                if self.schedule_retry_phase:
-                    self.collect_all_attempted.discard(self.schedule_retry_phase)
+
+                # Re-evaluate persisted preparation checkpoints.
+                # Do not create a new job or preparation ID.
+
+                self.collect_all_attempted.clear()
+
+                self.info(
+                    "SCHEDULE | RESUMING EXISTING OPERATION",
+                    "success",
+                )
+
             if self.collect_all_active:
-                self.query_one("#stop", Button).disabled = False
+
+                self.query_one(
+                    "#stop",
+                    Button,
+                ).disabled = False
+
                 self.advance_collect_all()
 
         def advance_collect_all(self):
-            """Reuse Main Collector operation handlers and completion callbacks."""
+
+            """
+            Continue the selected START ALL operation using
+            existing catalog, verification, member and job plans.
+
+            Recovery uses existing persisted data.
+            No new collection or checkpoint engine.
+            """
+
             if not self.collect_all_active:
                 return
+
             try:
+
+                from oic_all_dim import (
+                    OICDatabase,
+                    DB_PATH,
+                    execution_plan_matches,
+                    schedule_available,
+                    auth_status,
+                    credential_values,
+                    jwt_exp,
+                    THAILAND_TZ,
+                    TOKEN_REFRESH_MARGIN,
+                )
+
+                from oic_all_dim_prepare import (
+                    compatible_inventory,
+                    selected_cubes,
+                    normalize_settings,
+                    load_all_catalogs,
+                )
+
+                from oic_query import (
+                    load_verification_report,
+                    load_bundled_catalog,
+                )
+
+                # ============================================
+                # SCHEDULE AND AUTHENTICATION
+                # ============================================
+
                 if self.schedule_armed:
-                    from datetime import datetime
-                    from oic_all_dim import (schedule_available, auth_status,
-                                             credential_values, jwt_exp, THAILAND_TZ,
-                                             TOKEN_REFRESH_MARGIN)
-                    if not schedule_available("collection"):
+
+                    if not schedule_available(
+                        "collection"
+                    ):
                         return
+
                     status = auth_status()
+
                     cookie, token = credential_values()
-                    login = float(status.get("last_login") or 0)
+
+                    login = float(
+                        status.get("last_login") or 0
+                    )
+
                     expiry = jwt_exp(token)
+
                     now = time.time()
-                    if (not cookie or not token or login <= 0
-                            or datetime.fromtimestamp(login, THAILAND_TZ).date()
-                            != datetime.fromtimestamp(now, THAILAND_TZ).date()
-                            or not schedule_available("auth", at=login)
-                            or expiry <= now + TOKEN_REFRESH_MARGIN
-                            or status.get("cookie_status") != "VALID"
-                            or status.get("expires") != expiry
-                            or status.get("state") != "IDLE"):
-                        self.query_one("#status", Static).update(
-                            "WAITING AUTH / Waiting for today's validated Cookie and JWT"
+
+                    if (
+                        not cookie
+                        or not token
+                        or login <= 0
+                        or datetime.fromtimestamp(
+                            login,
+                            THAILAND_TZ,
+                        ).date()
+                        != datetime.fromtimestamp(
+                            now,
+                            THAILAND_TZ,
+                        ).date()
+                        or not schedule_available(
+                            "auth",
+                            at=login,
                         )
+                        or expiry <= now + TOKEN_REFRESH_MARGIN
+                        or status.get("cookie_status") != "VALID"
+                        or status.get("expires") != expiry
+                        or status.get("state") != "IDLE"
+                    ):
+
+                        self.query_one(
+                            "#status",
+                            Static,
+                        ).update(
+                            "WAITING AUTH / "
+                            "Waiting for today's validated Cookie and JWT"
+                        )
+
                         return
-                from oic_all_dim import OICDatabase, DB_PATH, execution_plan_matches
-                from oic_all_dim_prepare import (compatible_inventory, selected_cubes,
-                                                 plan_settings, normalize_settings)
-                from oic_query import load_verification_report, load_bundled_catalog
 
-                if self.stop_event.is_set() or self.active_run is not None:
-                    raise RuntimeError("Another operation is active or STOP was requested")
-                if self.busy or self.catalog_running or self.prepare_running or self.auth_check_running:
-                    raise RuntimeError("Another operation is active; reopen START ALL")
+                # ============================================
+                # EXISTING OPERATION GUARDS
+                # ============================================
+
+                if self.stop_event.is_set():
+                    return
+
+                if (
+                    self.active_run is not None
+                    or self.busy
+                    or self.catalog_running
+                    or self.prepare_running
+                    or self.auth_check_running
+                ):
+                    return
+
                 self.sync_runtime_credentials()
-                selection = self.collect_all_selection
-                mode, prep_id = selection["mode"], selection["prep_id"]
-                catalogs = self.catalog_snapshot
-                db = OICDatabase(DB_PATH) if DB_PATH.is_file() else None
-                try:
-                    prior = db.get_preparation(prep_id) if db and prep_id else None
-                    if mode == "resume":
-                        if not prior:
-                            raise RuntimeError("Saved preparation missing; use START NEW")
-                        summary = json.loads(prior["summary_json"])
-                        if prior["status"] == "READY":
-                            if not execution_plan_matches(db, prior, catalogs):
-                                raise RuntimeError("Saved plan no longer compatible; use Main Collector")
-                            settings = normalize_settings(summary["plan_settings"])
-                            scope = [k for k, (p, _, _) in catalogs.items()
-                                     if p["availability"] != "NOT_AVAILABLE"]
-                            if not settings.get("scope"):
-                                settings["scope"] = [k for k in catalogs if db.conn.execute(
-                                    "SELECT 1 FROM oic_jobs WHERE prep=? AND cube=? LIMIT 1",
-                                    (prep_id, k)).fetchone()]
-                            if set(settings["scope"]) != set(scope):
-                                raise RuntimeError("Saved plan is not full scope")
-                            auto_plan = {"job_id": summary.get("job_id") or "ALL",
-                                         "preparation_id": prep_id, "config": settings,
-                                         "create": False}
-                            self.action_start_collection(auto_plan=auto_plan)
-                            return
-                        if prior["status"] != "PREPARING" or not str(summary.get("job_id") or "").startswith("ALL-"):
-                            raise RuntimeError("Saved plan is not ready; use Main Collector")
-                        settings = normalize_settings(summary["plan_settings"])
-                        auto_plan = {"job_id": summary["job_id"], "preparation_id": prep_id,
-                                     "config": settings, "create": True}
-                    else:
-                        settings = (normalize_settings(json.loads(prior["summary_json"])["plan_settings"])
-                                    if prior else plan_settings(4, 1, 20))
-                        settings.pop("scope", None)
-                        auto_plan = {"job_id": "ALL-" + uuid.uuid4().hex,
-                                     "preparation_id": None, "config": settings, "create": True}
 
-                    available = {k: v for k, v in catalogs.items()
-                                 if v[0]["availability"] != "NOT_AVAILABLE"}
-                    ready = {k for k, (p, c, f) in available.items()
-                             if p["availability"] == "AVAILABLE" and c.get("web_scope_ready") and f}
-                    if ready != set(available):
-                        if (any(c.get("web_scope_ready") or f for _, c, f in available.values())
-                                and self.schedule_retry_phase != "catalog"):
-                            raise RuntimeError("Catalog incomplete; update it in SETTINGS")
-                        phase = "catalog"
+                selection = self.collect_all_selection
+
+                if not selection:
+
+                    raise RuntimeError(
+                        "START ALL selection missing"
+                    )
+
+                mode = selection["mode"]
+
+                prep_id = selection.get(
+                    "prep_id"
+                )
+
+                # Reload persisted catalog and verification data.
+                # Required after an interrupted preparation.
+
+                catalogs = load_all_catalogs()
+
+                self.catalog_snapshot = catalogs
+
+                self.field_catalog = catalogs["MV/FY"][1]
+
+                db = (
+                    OICDatabase(DB_PATH)
+                    if DB_PATH.is_file()
+                    else None
+                )
+
+                try:
+
+                    # ========================================
+                    # RECOVER THE SAME START ALL JOB
+                    # ========================================
+
+                    if mode == "new" and db:
+
+                        existing = latest_full_collection(
+                            db,
+                            catalogs,
+                            job_id=selection["job_id"],
+                        )
+
+                        if existing:
+
+                            mode = "resume"
+
+                            prep_id = existing["id"]
+
+                            self.collect_all_selection = {
+                                "mode": "resume",
+                                "prep_id": prep_id,
+                            }
+
+                    prior = (
+                        db.get_preparation(prep_id)
+                        if db and prep_id
+                        else None
+                    )
+
+                    # ========================================
+                    # RESUME EXISTING COLLECTION PLAN
+                    # ========================================
+
+                    if mode == "resume":
+
+                        if not prior:
+
+                            raise RuntimeError(
+                                "Saved preparation missing; "
+                                "use START NEW"
+                            )
+
+                        summary = json.loads(
+                            prior["summary_json"]
+                        )
+
+                        if prior["status"] == "READY":
+
+                            if not execution_plan_matches(
+                                db,
+                                prior,
+                                catalogs,
+                            ):
+
+                                raise RuntimeError(
+                                    "Saved plan no longer compatible; "
+                                    "use Main Collector"
+                                )
+
+                            settings = normalize_settings(
+                                summary["plan_settings"]
+                            )
+
+                            scope = [
+                                key
+                                for key, (profile, _, _)
+                                in catalogs.items()
+                                if profile["availability"]
+                                != "NOT_AVAILABLE"
+                            ]
+
+                            if not settings.get("scope"):
+
+                                settings["scope"] = [
+                                    key
+                                    for key in catalogs
+                                    if db.conn.execute(
+                                        """
+                                        SELECT 1
+                                        FROM oic_jobs
+                                        WHERE prep = ?
+                                        AND cube = ?
+                                        LIMIT 1
+                                        """,
+                                        (
+                                            prep_id,
+                                            key,
+                                        ),
+                                    ).fetchone()
+                                ]
+
+                            if set(settings["scope"]) != set(scope):
+
+                                raise RuntimeError(
+                                    "Saved plan is not full scope"
+                                )
+
+                            auto_plan = {
+                                "job_id": (
+                                    summary.get("job_id")
+                                    or "ALL"
+                                ),
+                                "preparation_id": prep_id,
+                                "config": settings,
+                                "create": False,
+                            }
+
+                            self.action_start_collection(
+                                auto_plan=auto_plan
+                            )
+
+                            return
+
+                        # ------------------------------------
+                        # INTERRUPTED JOB PLAN
+                        # ------------------------------------
+
+                        if (
+                            prior["status"] != "PREPARING"
+                            or not str(
+                                summary.get("job_id") or ""
+                            ).startswith("ALL-")
+                        ):
+
+                            raise RuntimeError(
+                                "Saved plan is not ready; "
+                                "use Main Collector"
+                            )
+
+                        settings = normalize_settings(
+                            summary["plan_settings"]
+                        )
+
+                        auto_plan = {
+                            "job_id": summary["job_id"],
+                            "preparation_id": prep_id,
+                            "config": settings,
+                            "create": True,
+                        }
+
+                    # ========================================
+                    # NEW OR INTERRUPTED PREPARATION
+                    # ========================================
+
+                    elif mode == "new":
+
+                        settings = normalize_settings(
+                            selection["config"]
+                        )
+
+                        settings.pop("scope", None)
+
+                        auto_plan = {
+                            "job_id": selection["job_id"],
+                            "preparation_id": None,
+                            "config": settings,
+                            "create": True,
+                        }
+
                     else:
+
+                        raise RuntimeError(
+                            "Invalid START ALL mode"
+                        )
+
+                    # ========================================
+                    # PHASE 1 / CATALOG DISCOVERY
+                    # ========================================
+
+                    available = {
+                        key: value
+                        for key, value in catalogs.items()
+                        if value[0]["availability"]
+                        != "NOT_AVAILABLE"
+                    }
+
+                    if not available:
+
+                        raise RuntimeError(
+                            "No available collection scope"
+                        )
+
+                    ready = {
+                        key
+                        for key, (
+                            profile,
+                            catalog,
+                            fields,
+                        ) in available.items()
+                        if (
+                            profile["availability"] == "AVAILABLE"
+                            and catalog.get("web_scope_ready")
+                            and fields
+                        )
+                    }
+
+                    if ready != set(available):
+
+                        phase = "catalog"
+
+                    else:
+
+                        # ====================================
+                        # PHASE 2 / FIELD VERIFICATION
+                        # ====================================
+
                         verified = set()
+
                         for key, (_, _, fields) in available.items():
+
                             code, kind = key.split("/")
-                            bundle = load_bundled_catalog(code, kind) or {}
-                            if (load_verification_report(code, kind) is not None
-                                    or any((bundle.get("verification_report_counts") or {}).values())
-                                    or any(f.get("verification_method") == "XMLA_EXECUTE"
-                                           and f.get("verified_at") for f in fields)):
+
+                            report = load_verification_report(
+                                code,
+                                kind,
+                            )
+
+                            bundle = (
+                                load_bundled_catalog(
+                                    code,
+                                    kind,
+                                )
+                                or {}
+                            )
+
+                            if report is not None:
+
+                                # A partial verification report
+                                # is not a completed verification.
+
+                                if not report.get(
+                                    "completed_at"
+                                ):
+
+                                    continue
+
                                 verified.add(key)
+
+                            elif any(
+                                (
+                                    bundle.get(
+                                        "verification_report_counts"
+                                    )
+                                    or {}
+                                ).values()
+                            ):
+
+                                verified.add(key)
+
                         if verified != set(available):
-                            if verified and self.schedule_retry_phase != "verify":
-                                raise RuntimeError("Verification incomplete; use VERIFY FIELDS in Main Collector")
+
                             phase = "verify"
+
                         else:
-                            selected = selected_cubes(catalogs, settings)
+
+                            # ================================
+                            # PHASE 3 / MEMBER INVENTORY
+                            # ================================
+
+                            selected = selected_cubes(
+                                catalogs,
+                                settings,
+                            )
+
                             if set(selected) != set(available):
-                                raise RuntimeError("Saved plan does not cover all available cubes")
-                            settings["scope"] = list(selected)
+
+                                raise RuntimeError(
+                                    "Saved plan does not cover "
+                                    "all available cubes"
+                                )
+
+                            settings["scope"] = list(
+                                selected
+                            )
+
                             try:
+
                                 if not db:
-                                    raise ValueError("No saved member inventory")
-                                compatible_inventory(db.conn, selected)
+
+                                    raise ValueError(
+                                        "No saved member inventory"
+                                    )
+
+                                compatible_inventory(
+                                    db.conn,
+                                    selected,
+                                )
+
                             except ValueError:
-                                if (db and db.conn.execute(
-                                        "SELECT 1 FROM oic_dimensions LIMIT 1").fetchone()
-                                        and self.schedule_retry_phase != "members"):
-                                    raise RuntimeError("Member inventory incomplete or incompatible; use REFRESH MEMBERS in Main Collector")
+
+                                # Existing member discovery engine
+                                # restores its SQLite checkpoints.
+
                                 phase = "members"
+
                             else:
-                                self.action_start_collection(auto_plan=auto_plan)
+
+                                # ============================
+                                # PHASE 4 / JOB PLAN
+                                # PHASE 5 / COLLECTION
+                                # ============================
+
+                                self.action_start_collection(
+                                    auto_plan=auto_plan
+                                )
+
                                 return
+
                 finally:
+
                     if db:
+
                         db.close()
 
+                # ============================================
+                # CONTINUE THE REQUIRED PREPARATION PHASE
+                # ============================================
+
                 if phase in self.collect_all_attempted:
-                    raise RuntimeError(f"{phase.upper()} still unavailable; update in Main Collector")
-                self.collect_all_attempted.add(phase)
+
+                    raise RuntimeError(
+                        f"{phase.upper()} still incomplete; "
+                        "update in Main Collector"
+                    )
+
+                # Check again before launching the next phase.
+
+                if (
+                    self.schedule_armed
+                    and not schedule_available("collection")
+                ):
+                    return
+
+                self.collect_all_attempted.add(
+                    phase
+                )
+
                 self.schedule_retry_phase = None
-                self.info(f"START ALL | Preparing missing {phase.upper()}")
+
+                self.info(
+                    f"START ALL | CONTINUING {phase.upper()}"
+                )
+
                 if phase == "members":
+
                     self.action_prepare_all_dimensions()
+
                 else:
-                    self.start_catalog_workflow(phase)
+
+                    # Existing catalog worker.
+                    # Existing verification checkpoint recovery.
+                    #
+                    # Catalog discovery may refresh saved cubes.
+                    # Verification reuses previously verified fields.
+                    # Member discovery resumes persisted inventory.
+
+                    self.start_catalog_workflow(
+                        phase
+                    )
+
                 if not self.busy:
-                    raise RuntimeError(f"Could not start {phase.upper()}; use Main Collector")
+
+                    raise RuntimeError(
+                        f"Could not start {phase.upper()}; "
+                        "use Main Collector"
+                    )
+
             except Exception as exc:
+
                 self.collect_all_active = False
+
                 self.schedule_armed = False
+
                 self.schedule_paused = False
-                self.query_one("#stop", Button).disabled = not self.busy and self.active_run is None
-                self.info(f"START ALL | {exc}", "error")
-                self.query_one("#status", Static).update("START ALL / INCOMPLETE")
+
+                self.query_one(
+                    "#stop",
+                    Button,
+                ).disabled = (
+                    not self.busy
+                    and self.active_run is None
+                )
+
+                self.info(
+                    f"START ALL | {exc}",
+                    "error",
+                )
+
+                self.query_one(
+                    "#status",
+                    Static,
+                ).update(
+                    "START ALL / INCOMPLETE"
+                )
+
+            # Source-compatible replacement for PR #33.
+            # No new dependencies or database schema changes.
+            # Windows shutdown and live OIC execution not tested.
 
         def action_start_collection(self,jid=None,auto_plan=None) -> None:
             if self.busy or self.catalog_running or self.auth_check_running or self.active_run is not None:
@@ -7867,126 +8347,566 @@ def launch_auto_auth() -> None:
 # ============================================================
 
 
-def latest_full_collection(db, catalogs):
-    """Latest full-scope plan, including interrupted START ALL planning."""
-    scope = {key for key, (profile, _, _) in catalogs.items()
-             if profile["availability"] != "NOT_AVAILABLE"}
-    for row in db.conn.execute("""
-        SELECT p.* FROM oic_preparations p
-        ORDER BY max(p.created_at, coalesce(
-            (SELECT max(r.created_at) FROM oic_runs r WHERE r.prep=p.id), 0)) DESC,
-            p.id DESC
-    """):
-        summary = json.loads(row["summary_json"] or "{}")
-        settings = summary.get("plan_settings") or {}
-        if summary.get("scope") != "WEB_ONLY" or not settings:
+def latest_full_collection(db, catalogs, job_id=None):
+    """
+    Find the latest full collection or the exact START ALL job.
+
+    An explicit job_id must never fall back to an older collection.
+    """
+
+    scope = {
+        key
+        for key, (profile, _, _) in catalogs.items()
+        if profile["availability"] != "NOT_AVAILABLE"
+    }
+
+    rows = db.conn.execute("""
+        SELECT p.*
+        FROM oic_preparations p
+        ORDER BY max(
+            p.created_at,
+            coalesce(
+                (
+                    SELECT max(r.created_at)
+                    FROM oic_runs r
+                    WHERE r.prep = p.id
+                ),
+                0
+            )
+        ) DESC, p.id DESC
+    """)
+
+    for row in rows:
+
+        summary = json.loads(
+            row["summary_json"] or "{}"
+        )
+
+        if job_id is not None:
+
+            if summary.get("job_id") == job_id:
+                return dict(row)
+
             continue
-        keys = {r[0] for r in db.conn.execute(
-            "SELECT DISTINCT cube FROM oic_jobs WHERE prep=?", (row["id"],))}
-        internal = str(summary.get("job_id") or "").startswith("ALL-")
-        if (keys or internal) and set(settings.get("scope") or keys) == scope:
+
+        settings = summary.get("plan_settings") or {}
+
+        if (
+            summary.get("scope") != "WEB_ONLY"
+            or not settings
+        ):
+            continue
+
+        keys = {
+            r[0]
+            for r in db.conn.execute(
+                """
+                SELECT DISTINCT cube
+                FROM oic_jobs
+                WHERE prep = ?
+                """,
+                (row["id"],),
+            )
+        }
+
+        internal = str(
+            summary.get("job_id") or ""
+        ).startswith("ALL-")
+
+        if (
+            (keys or internal)
+            and set(settings.get("scope") or keys) == scope
+        ):
             return dict(row)
+
     return None
 
 
 def select_collect_all_mode(auto_resume=False):
-    """Choose before launching AUTO AUTH or the existing Main Collector."""
-    from oic_all_dim import OICDatabase, DB_PATH, process_alive, supervisor_lock
-    from oic_all_dim_prepare import load_all_catalogs
+    """
+    Resume the latest START ALL operation, including preparation
+    interrupted before the full collection plan was created.
+
+    Only the selected operation is persisted.
+    Existing SQLite and catalog checkpoints remain unchanged.
+
+    Runtime state:
+        output/oic_all_dim/start_all_selection.json
+    """
+
+    from oic_all_dim import (
+        OICDatabase,
+        DB_PATH,
+        process_alive,
+        supervisor_lock,
+    )
+
+    from oic_all_dim_prepare import (
+        load_all_catalogs,
+        plan_settings,
+        normalize_settings,
+    )
 
     catalogs = load_all_catalogs()
 
-    def inspect(details=True):
-        db = OICDatabase(DB_PATH) if DB_PATH.is_file() else None
+    selection_path = DB_PATH.with_name(
+        "start_all_selection.json"
+    )
+
+    def load_selection():
+
+        if not selection_path.is_file():
+            return None
+
         try:
-            latest, recent, coverage, live = None, None, {}, []
-            if db:
-                for run in db.active_runs():
-                    supervisor = process_alive(run["supervisor_pid"], run["supervisor_created"])
-                    workers = any(process_alive(w["pid"], w["created"])
-                                  for w in db.workers(run["id"]))
-                    if supervisor or workers:
-                        live.append((run, supervisor))
-                if details:
-                    latest = latest_full_collection(db, catalogs)
-                    if latest:
-                        recent = db.conn.execute(
-                            "SELECT state,stop FROM oic_runs WHERE prep=? ORDER BY created_at DESC LIMIT 1",
-                            (latest["id"],)).fetchone()
-                        coverage = db.coverage(latest["id"])
-            try:
-                with supervisor_lock():
-                    locked = False
-            except RuntimeError:
-                locked = True
-            return latest, live, locked, recent, coverage
+
+            selection = json.loads(
+                selection_path.read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            if not isinstance(selection, dict):
+                raise ValueError("Invalid selection")
+
+            if selection.get("mode") != "new":
+                raise ValueError("Invalid saved mode")
+
+            job_id = selection.get("job_id")
+
+            if (
+                not isinstance(job_id, str)
+                or not job_id.startswith("ALL-")
+            ):
+                raise ValueError("Invalid saved job ID")
+
+            selection["config"] = normalize_settings(
+                selection["config"]
+            )
+
+            return selection
+
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+
+            raise RuntimeError(
+                "Saved START ALL selection is invalid. "
+                "Use START NEW COLLECTION to replace it."
+            ) from exc
+
+    def save_selection(selection):
+
+        selection_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        temporary = selection_path.with_name(
+            f"start_all_selection_{uuid.uuid4().hex}.tmp"
+        )
+
+        try:
+
+            with temporary.open(
+                "w",
+                encoding="utf-8",
+            ) as stream:
+
+                json.dump(
+                    selection,
+                    stream,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            os.replace(
+                temporary,
+                selection_path,
+            )
+
         finally:
+
+            temporary.unlink(missing_ok=True)
+
+    def inspect(details=True, selection=None):
+
+        db = (
+            OICDatabase(DB_PATH)
+            if DB_PATH.is_file()
+            else None
+        )
+
+        try:
+
+            latest = None
+            recent = None
+            coverage = {}
+            live = []
+
+            if db:
+
+                for run in db.active_runs():
+
+                    supervisor = process_alive(
+                        run["supervisor_pid"],
+                        run["supervisor_created"],
+                    )
+
+                    workers = any(
+                        process_alive(
+                            worker["pid"],
+                            worker["created"],
+                        )
+                        for worker in db.workers(run["id"])
+                    )
+
+                    if supervisor or workers:
+
+                        live.append(
+                            (run, supervisor)
+                        )
+
+                if details:
+
+                    latest = latest_full_collection(
+                        db,
+                        catalogs,
+                        job_id=(
+                            selection["job_id"]
+                            if selection
+                            else None
+                        ),
+                    )
+
+                    if latest:
+
+                        recent = db.conn.execute(
+                            """
+                            SELECT state, stop
+                            FROM oic_runs
+                            WHERE prep = ?
+                            ORDER BY created_at DESC
+                            LIMIT 1
+                            """,
+                            (latest["id"],),
+                        ).fetchone()
+
+                        coverage = db.coverage(
+                            latest["id"]
+                        )
+
+            try:
+
+                with supervisor_lock():
+
+                    locked = False
+
+            except RuntimeError:
+
+                locked = True
+
+            return (
+                latest,
+                live,
+                locked,
+                recent,
+                coverage,
+            )
+
+        finally:
+
             if db:
                 db.close()
 
-    latest, live, locked, recent, coverage = inspect()
-    state = ("STOPPING" if any(r["stop"] for r, _ in live) else "RUNNING") if live else (
-        "BUSY" if locked else recent["state"] if recent else latest["status"] if latest else "NOT FOUND")
-    print("\nOIC / ALL COLLECTION LAUNCHER")
-    print(f"Latest full collection: {latest['id'][:12] if latest else '-'}")
-    print(f"Status: {state}")
+    # Load the operation selected before a shutdown.
+
+    saved_selection = None
+    selection_error = None
+
+    try:
+
+        saved_selection = load_selection()
+
+    except RuntimeError as exc:
+
+        selection_error = str(exc)
+
+    latest, live, locked, recent, coverage = inspect(
+        selection=saved_selection
+    )
+
     if live:
-        print("Active run: " + ", ".join(r["id"][:12] for r, _ in live))
-    if coverage.get("planned"):
-        print(f"Progress: {coverage['covered']:,}/{coverage['planned']:,} cells")
-    if auto_resume:
-        choice = "1"
-        print("AUTO RESUME")
+
+        state = (
+            "STOPPING"
+            if any(run["stop"] for run, _ in live)
+            else "RUNNING"
+        )
+
+    elif locked:
+
+        state = "BUSY"
+
+    elif recent:
+
+        state = recent["state"]
+
+    elif latest:
+
+        state = latest["status"]
+
+    elif saved_selection:
+
+        state = "PREPARATION INTERRUPTED"
+
     else:
-        print("\n[1] RESUME LATEST COLLECTION\n[2] START NEW COLLECTION\n[0] EXIT")
-        default = "1" if latest or live or locked else "2"
+
+        state = "NOT FOUND"
+
+    print("\nOIC / ALL COLLECTION LAUNCHER")
+
+    print(
+        "Latest full collection: "
+        + (latest["id"][:12] if latest else "-")
+    )
+
+    print(f"Status: {state}")
+
+    if saved_selection:
+
+        print(
+            f"START ALL Job: "
+            f"{saved_selection['job_id']}"
+        )
+
+    if selection_error:
+
+        print(f"WARNING: {selection_error}")
+
+    if live:
+
+        print(
+            "Active run: "
+            + ", ".join(
+                run["id"][:12]
+                for run, _ in live
+            )
+        )
+
+    if coverage.get("planned"):
+
+        print(
+            f"Progress: "
+            f"{coverage['covered']:,}/"
+            f"{coverage['planned']:,} cells"
+        )
+
+    # --------------------------------------------------------
+    # SELECT MODE
+    # --------------------------------------------------------
+
+    if auto_resume:
+
+        choice = "1"
+
+        print("AUTO RESUME")
+
+    else:
+
+        print(
+            "\n[1] RESUME LATEST COLLECTION"
+            "\n[2] START NEW COLLECTION"
+            "\n[0] EXIT"
+        )
+
+        default = (
+            "1"
+            if latest or saved_selection or live or locked
+            else "2"
+        )
+
         while True:
-            choice = input(f"Select option [{default}]: ").strip() or default
+
+            choice = (
+                input(
+                    f"Select option [{default}]: "
+                ).strip()
+                or default
+            )
+
             if choice in ("0", "1", "2"):
                 break
+
     if choice == "0":
         return None
 
-    # Recheck after input: another collector may have started while waiting.
-    latest, live, locked, recent, coverage = inspect()
+    # --------------------------------------------------------
+    # RESUME
+    # --------------------------------------------------------
+
     if choice == "1":
+
+        if selection_error:
+
+            print(selection_error)
+            return None
+
+        saved_selection = load_selection()
+
+        latest, live, locked, recent, coverage = inspect(
+            selection=saved_selection
+        )
+
         if live or locked:
-            print("Collection or preparation already active. No new process started.")
+
+            print(
+                "Collection or preparation already active. "
+                "No new process started."
+            )
+
             return None
-        if not latest:
-            print("No full collection plan. Choose START NEW COLLECTION first.")
-            return None
-        if (auto_resume and recent and recent["state"] == "COMPLETED"
-                and coverage.get("planned") and coverage.get("covered") == coverage["planned"]):
-            print("Latest full collection already completed.")
-            return None
-        return {"mode": "resume", "prep_id": latest["id"]}
+
+        if latest:
+
+            if (
+                auto_resume
+                and recent
+                and recent["state"] == "COMPLETED"
+                and coverage.get("planned")
+                and coverage.get("covered") == coverage["planned"]
+            ):
+
+                print(
+                    "Latest full collection already completed."
+                )
+
+                return None
+
+            return {
+                "mode": "resume",
+                "prep_id": latest["id"],
+            }
+
+        # A START NEW operation was saved, but its full plan
+        # had not yet been created when the process stopped.
+        #
+        # Continue Catalog / Verification / Members using
+        # the same job ID and configuration.
+
+        if saved_selection:
+
+            print(
+                "RESUMING INTERRUPTED PREPARATION"
+            )
+
+            return saved_selection
+
+        print(
+            "No saved START ALL operation or full collection plan. "
+            "Choose START NEW COLLECTION first."
+        )
+
+        return None
+
+    # --------------------------------------------------------
+    # START NEW
+    # --------------------------------------------------------
+
+    latest, live, locked, _, _ = inspect()
 
     if live or locked:
-        print("STOPPING PREVIOUS COLLECTION / Waiting for workers and Excel export...")
+
+        print(
+            "STOPPING PREVIOUS COLLECTION / "
+            "Waiting for workers and Excel export..."
+        )
+
         announced = False
+
         while live or locked:
+
             if live:
+
                 db = OICDatabase(DB_PATH)
+
                 try:
+
                     for run, supervisor in live:
-                        current = db.run(run["id"])
-                        if not current or current["state"] != "RUNNING":
+
+                        current = db.run(
+                            run["id"]
+                        )
+
+                        if (
+                            not current
+                            or current["state"] != "RUNNING"
+                        ):
                             continue
-                        # Wait for the existing worker startup barrier before
-                        # sending an external STOP; the startup waiter relies on it.
-                        if (current["barrier"] or not supervisor) and not current["stop"]:
+
+                        if (
+                            current["barrier"]
+                            or not supervisor
+                        ) and not current["stop"]:
+
                             db.stop(run["id"])
-                            print(f"STOP REQUESTED / {run['id'][:12]}")
+
+                            print(
+                                f"STOP REQUESTED / "
+                                f"{run['id'][:12]}"
+                            )
+
                 finally:
+
                     db.close()
+
             elif not announced:
-                print("Waiting for active operation. If preparing, press STOP in its Main Collector.")
+
+                print(
+                    "Waiting for active operation. "
+                    "If preparing, press STOP in its Main Collector."
+                )
+
                 announced = True
+
             time.sleep(1)
-            _, live, locked, _, _ = inspect(details=False)
+
+            _, live, locked, _, _ = inspect(
+                details=False
+            )
+
     latest, _, _, _, _ = inspect()
-    return {"mode": "new", "prep_id": latest["id"] if latest else None}
+
+    if latest:
+
+        settings = normalize_settings(
+            json.loads(
+                latest["summary_json"]
+            )["plan_settings"]
+        )
+
+    else:
+
+        settings = plan_settings(4, 1, 20)
+
+    settings.pop("scope", None)
+
+    selection = {
+        "mode": "new",
+        "prep_id": None,
+        "job_id": "ALL-" + uuid.uuid4().hex,
+        "config": settings,
+    }
+
+    # Persist the selected operation before any preparation.
+    # A sudden shutdown can no longer lose START NEW intent.
+
+    with supervisor_lock():
+
+        save_selection(selection)
+
+    return selection
 
 
 def main() -> int:

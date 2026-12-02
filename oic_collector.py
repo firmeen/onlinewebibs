@@ -3100,8 +3100,15 @@ def launch_terminal_ui(args, return_app: bool = False):
                 if self.catalog_snapshot:
                     self.update_catalog_summary()
 
+        # Replace on_mount() inside class OICApp only.
+
         def on_mount(self) -> None:
-            apply_ui_layout(self,self.size.width,self.size.height)
+            apply_ui_layout(
+                self,
+                self.size.width,
+                self.size.height,
+            )
+
             table = self.query_one(
                 "#table",
                 DataTable,
@@ -3139,23 +3146,31 @@ def launch_terminal_ui(args, return_app: bool = False):
 
             self.query_one("#stop", Button).disabled = True
             self.query_one("#force_stop", Button).disabled = True
+
             self.select_category("MV")
-            self.set_interval(1.0, self.poll_selected_run)
-            self.set_interval(1.0, self.poll_applied_selection)
+
+            self.set_interval(
+                1.0,
+                self.poll_selected_run,
+            )
+
+            self.set_interval(
+                1.0,
+                self.poll_applied_selection,
+            )
+
             from oic_all_dim_prepare import load_all_catalogs
+
             self.catalog_snapshot = load_all_catalogs()
             self.field_catalog = self.catalog_snapshot["MV/FY"][1]
+
             self.update_catalog_summary()
             self.reload_member_summary()
 
-            # Load local configuration without making
-            # any network requests.
-
             self.reload_from_env(
-                auto_check=False
+                auto_check=False,
             )
-            # Resolve the configured output location before restoring the
-            # Applied Query List or reconnecting to an active batch.
+
             self.adopt_legacy_plan()
             self.poll_applied_selection()
             self.reconnect_active_batch()
@@ -3171,30 +3186,39 @@ def launch_terminal_ui(args, return_app: bool = False):
                 "Cookie requires GenToken verification."
             )
 
-            # Live local JWT countdown.
+            # Live JWT countdown.
+
             self.set_interval(
                 1.0,
                 self.refresh_auth_cards,
             )
 
-            # Periodically detect external .env changes.
+            # Reload Cookie and JWT without requesting GenToken.
+
             self.set_interval(
                 3.0,
                 self.watch_env_file,
             )
 
-            # Revalidate Session while the application
-            # remains open. Does not run before UI startup.
-            self.set_interval(
-                SESSION_RECHECK_SECONDS,
-                self.periodic_session_check,
+            # AUTO AUTH PROCESS WATCHDOG
+            # Independent from collection and authentication states.
+
+            self._auto_auth_watchdog_lock = threading.Lock()
+
+            # Allow the initial AUTO AUTH process to start.
+
+            self._auto_auth_next_launch = (
+                time.monotonic() + 10.0
             )
 
-            # Initial network validation starts AFTER
-            # the UI has mounted and become usable.
-            self.set_timer(
-                0.5,
-                self.action_check_session,
+            self.set_interval(
+                5.0,
+                self.watch_auto_auth,
+            )
+
+            self.info(
+                "AUTO AUTH WATCHDOG | ENABLED | Interval: 5s",
+                "success",
             )
 
         # ====================================================
@@ -3524,69 +3548,172 @@ def launch_terminal_ui(args, return_app: bool = False):
             self.info("AUTH | "+("Login completed" if not error else error),"success" if not error else "warning")
 
         def sync_runtime_credentials(self):
-            from oic_all_dim import credential_values,auth_status,jwt_exp,AUTH_RECOVERY_STATES
-            status=auth_status()
-            active=self.busy or self.active_run is not None or self.catalog_running
-            if active or not self.dirty:
-                signature=env_signature()
-                if signature!=self.last_env_signature:
-                    cookie,token=credential_values()
-                    self.last_cookie_value=cookie
-                    self.last_token_value=token
-                    self.active_token=token
-                    self.query_one("#cookie",Input).value=cookie
-                    self.query_one("#token",Input).value=token
-                    self.last_env_signature=signature
-                    self.dirty=False
-                    self.cookie_state="NOT CHECKED" if cookie else "MISSING"
-                if status.get("state") in ("REFRESHING",*AUTH_RECOVERY_STATES,"ERROR","STOPPED"):
-                    self.auth_operation=status["state"]
-                    self.cookie_state=status.get("cookie_status","NOT CHECKED")
-                elif status.get("cookie_status")=="VALID" and status.get("expires")==jwt_exp(self.token_value()):
-                    self.cookie_state="VALID"
-                    self.auth_operation="IDLE"
-                    if status.get("last_check"):
-                        self.cookie_checked_at=datetime.fromtimestamp(status["last_check"]).strftime("%H:%M:%S")
-                    self.cookie_message="Shared authentication validated"
-                event=status.get("updated_at")
-                if event and event!=getattr(self,"last_auth_event",None):
-                    self.last_auth_event=event
-                    self.info("AUTH | "+status.get("state","IDLE"))
-            self.query_one("#auto_auth",Button).disabled=(bool(getattr(self,"offline_operation",None)) or self.auth_check_running or
-                (active and (self.stop_event.is_set() or status.get("state") not in ("WAITING_AUTH","AUTH_RETRY_WAIT"))))
+            from oic_all_dim import (
+                credential_values,
+                auth_status,
+                jwt_exp,
+                AUTH_RECOVERY_STATES,
+            )
+
+            active = (
+                self.busy
+                or self.active_run is not None
+                or self.catalog_running
+            )
+
+            # Always synchronize authentication independently
+            # from self.dirty and collection state.
+
+            signature = env_signature()
+
+            cookie, token = credential_values()
+
+            cookie = normalize_cookie(cookie)
+            token = normalize_token(token)
+
+            cookie_changed = False
+
+            if signature != self.last_env_signature:
+
+                cookie_changed = cookie != self.cookie_value()
+                token_changed = token != self.token_value()
+
+                # Update tracking values before updating inputs
+                # to prevent redundant authentication requests.
+
+                self.last_cookie_value = cookie
+                self.last_token_value = token
+                self.active_token = token
+
+                if cookie_changed:
+                    self.query_one("#cookie", Input).value = cookie
+
+                if token_changed:
+                    self.query_one("#token", Input).value = token
+
+                self.last_env_signature = signature
+
+                # Preserve self.dirty and unsaved output settings.
+
+            # Read the authoritative shared authentication status.
+
+            status = auth_status()
+            state = status.get("state", "IDLE")
+            shared_cookie_status = status.get("cookie_status")
+            current_exp = jwt_exp(self.token_value())
+
+            credentials_match = (
+                self.cookie_value() == cookie
+                and self.token_value() == token
+            )
+
+            auth_verified = (
+                credentials_match
+                and bool(cookie)
+                and current_exp > 0
+                and shared_cookie_status == "VALID"
+                and status.get("expires") == current_exp
+            )
+
+            # Display the actual shared authentication result.
+
+            if not self.cookie_value():
+
+                self.cookie_state = "MISSING"
+                self.cookie_message = "Cookie is missing"
+                self.cookie_checked_at = "—"
+
+            elif auth_verified:
+
+                self.cookie_state = "VALID"
+                self.cookie_message = "Shared authentication validated"
+
+                if status.get("last_check"):
+                    self.cookie_checked_at = datetime.fromtimestamp(
+                        status["last_check"]
+                    ).strftime("%H:%M:%S")
+
+            elif credentials_match and shared_cookie_status in (
+                "CHECKING",
+                "SESSION_EXPIRED",
+                "REJECTED",
+                "ERROR",
+                "NOT CHECKED",
+                "MISSING",
+            ):
+
+                self.cookie_state = shared_cookie_status
+                self.cookie_message = (
+                    status.get("last_error")
+                    or shared_cookie_status
+                )
+
+            elif cookie_changed:
+
+                # Only invalidate an actual Cookie change
+                # when shared validation has not been confirmed.
+
+                self.cookie_state = "NOT CHECKED"
+                self.cookie_message = "Awaiting shared authentication status"
+                self.cookie_checked_at = "—"
+
+            # Synchronize authentication operation independently.
+
+            if state in (
+                "REFRESHING",
+                *AUTH_RECOVERY_STATES,
+                "ERROR",
+                "STOPPED",
+            ):
+                self.auth_operation = state
+
+            elif state == "IDLE":
+                self.auth_operation = "IDLE"
+
+            # Log only new shared authentication events.
+
+            event = status.get("updated_at")
+
+            if event and event != getattr(self, "last_auth_event", None):
+
+                self.last_auth_event = event
+
+                self.info(
+                    "AUTH | " + state,
+                    "error" if state == "ERROR" else "info",
+                )
+
+            # Preserve existing manual AUTO AUTH button behavior.
+
+            self.query_one("#auto_auth", Button).disabled = (
+                bool(getattr(self, "offline_operation", None))
+                or self.auth_check_running
+                or (
+                    active
+                    and (
+                        self.stop_event.is_set()
+                        or state not in (
+                            "WAITING_AUTH",
+                            "AUTH_RETRY_WAIT",
+                        )
+                    )
+                )
+            )
+
             self.refresh_auth_cards()
+
+            # Local synchronization only.
+            # No GenToken, Selenium, additional timers or database changes.
+            # Existing JWT expiry matching retained.
+            # Windows runtime verification is still required.
 
         def watch_env_file(self) -> None:
             if self.auth_check_running:
                 return
-            if self.busy or self.catalog_running or self.active_run is not None:
-                self.sync_runtime_credentials()
-                return
-            if not self.dirty and env_signature()==self.last_env_signature:
-                self.sync_runtime_credentials()
 
-            current_signature = (
-                env_signature()
-            )
-
-            if (
-                current_signature
-                == self.last_env_signature
-            ):
-                return
-
-            if self.dirty:
-                # Preserve unsaved editor changes.
-                return
-
-            self.info(
-                "External .env change detected. Reloading.",
-                "warning",
-            )
-
-            self.reload_from_env(
-                auto_check=True
-            )
+            # Reload shared credentials only.
+            # Never trigger another GenToken request.
+            self.sync_runtime_credentials()
 
         # ====================================================
         # SAVE .ENV
@@ -3729,6 +3856,78 @@ def launch_terminal_ui(args, return_app: bool = False):
                 return
 
             self.action_check_session()
+
+        # Add this method inside class OICApp.
+        # Uses the existing launch_auto_auth() function.
+
+        @work(
+            thread=True,
+            group="auto-auth-watchdog",
+            exclusive=False,
+            exit_on_error=False,
+        )
+        def watch_auto_auth(self) -> None:
+
+            if os.name != "nt":
+                return
+
+            # Prevent overlapping watchdog executions.
+
+            lock = self._auto_auth_watchdog_lock
+
+            if not lock.acquire(blocking=False):
+                return
+
+            try:
+
+                from oic_auto_auth import auto_auth_running
+
+                # AUTO AUTH is already running.
+
+                if auto_auth_running():
+                    return
+
+                # Prevent repeated window launches during startup.
+
+                if time.monotonic() < self._auto_auth_next_launch:
+                    return
+
+                self.call_from_thread(
+                    self.info,
+                    "AUTO AUTH WATCHDOG | Process stopped. Restarting...",
+                    "warning",
+                )
+
+                # Launch an independent visible terminal window.
+
+                launch_auto_auth()
+
+                # Allow the new process to acquire its instance lock
+                # before another restart attempt.
+
+                self._auto_auth_next_launch = (
+                    time.monotonic() + 15.0
+                )
+
+            except Exception as exc:
+
+                self._auto_auth_next_launch = (
+                    time.monotonic() + 15.0
+                )
+
+                self.call_from_thread(
+                    self.info,
+                    f"AUTO AUTH WATCHDOG | ERROR | {type(exc).__name__}",
+                    "error",
+                )
+
+            finally:
+
+                lock.release()
+
+            # Detects stopped processes, not frozen processes.
+            # Active while Main Collector remains open.
+            # Windows runtime verification is still required.
 
         # ====================================================
         # ASYNCHRONOUS SESSION VALIDATION
@@ -7312,6 +7511,83 @@ def launch_terminal_ui(args, return_app: bool = False):
     else:
         OICApp().run()
 
+def launch_auto_auth() -> None:
+    import os
+    import sys
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parent
+    auth_script = project_root / "oic_auto_auth.py"
+
+    if not auth_script.is_file():
+        print(
+            "AUTO AUTH: oic_auto_auth.py not found",
+            file=sys.stderr,
+        )
+        return
+
+    try:
+        from oic_auto_auth import auto_auth_running
+
+        if auto_auth_running():
+            return
+
+        if os.name != "nt":
+            print(
+                "AUTO AUTH: Windows is required",
+                file=sys.stderr,
+            )
+            return
+
+        wt = shutil.which("wt.exe") or shutil.which("wt")
+
+        if wt:
+            try:
+                result = subprocess.run(
+                    [
+                        wt,
+                        "-w", "new",
+                        "new-tab",
+                        "--startingDirectory", str(project_root),
+                        "--title", "OIC AUTO AUTH",
+                        "--suppressApplicationTitle",
+                        sys.executable,
+                        str(auth_script),
+                    ],
+                    cwd=str(project_root),
+                    check=False,
+                    timeout=15,
+                )
+
+                if result.returncode == 0:
+                    return
+
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        # Visible console fallback when Windows Terminal
+        # is unavailable or fails to launch.
+
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(auth_script),
+            ],
+            cwd=str(project_root),
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+
+    except Exception as exc:
+        print(
+            f"AUTO AUTH LAUNCH FAILED: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+    # Actual window launch requires verification on Windows.
+
+
 
 # ============================================================
 # ENTRY POINT
@@ -7325,13 +7601,35 @@ def main() -> int:
         )
     )
 
-    parser.add_argument("--job-designer",action="store_true")
-    parser.add_argument("--jobs-file",default=str(JOB_LIST_PATH))
+    parser.add_argument(
+        "--job-designer",
+        action="store_true",
+    )
+
+    parser.add_argument(
+        "--jobs-file",
+        default=str(JOB_LIST_PATH),
+    )
+
     parser.add_argument("--edit-job")
-    parser.add_argument("--designer", action="store_true",
-                        help="Open the dedicated Textual query designer")
-    parser.add_argument("--selection-file", type=str, default="output/applied_queries.json")
-    parser.add_argument("--category", choices=list(PROFILES), default="MV")
+
+    parser.add_argument(
+        "--designer",
+        action="store_true",
+        help="Open the dedicated Textual query designer",
+    )
+
+    parser.add_argument(
+        "--selection-file",
+        type=str,
+        default="output/applied_queries.json",
+    )
+
+    parser.add_argument(
+        "--category",
+        choices=list(PROFILES),
+        default="MV",
+    )
 
     parser.add_argument(
         "--cli",
@@ -7345,9 +7643,7 @@ def main() -> int:
     parser.add_argument(
         "--headless",
         action="store_true",
-        help=(
-            "Run collection without Terminal UI"
-        ),
+        help="Run collection without Terminal UI",
     )
 
     parser.add_argument(
@@ -7383,25 +7679,26 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    if (
-        args.timeout < 1
-        or args.retries < 1
-    ):
+    if args.timeout < 1 or args.retries < 1:
         parser.error(
             "--timeout and --retries must be positive"
         )
-
-    # --cli is now an interactive UI alias.
-    # It never starts authentication before UI startup.
-    #
-    # Explicit headless mode remains available for
-    # scripts and scheduled jobs.
 
     if args.headless or args.test_only:
         return run_headless(args)
 
     try:
+        # Launch independent AUTO AUTH window only
+        # when starting the Main Collector.
+        #
+        # No duplicate launch from Query Designer,
+        # Job Designer, Headless or Test Only modes.
+
+        if not args.designer and not args.job_designer:
+            launch_auto_auth()
+
         launch_terminal_ui(args)
+
         return 0
 
     except RuntimeError as exc:
